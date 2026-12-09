@@ -1,0 +1,12 @@
+case	threads	impl	ms	mean_util	rc
+detect	16	rs_gpu	8284	31.8	0
+detect	16	rs_cpu	42434	0.0	0
+detect	16	cpp_gpu	38320	29.4	0
+detect	16	cpp_cpu	100225	0.0	0
+detect	32	rs_gpu	4847	57.3	0
+detect	32	rs_cpu	22044	0.0	0
+detect	32	cpp_gpu	21225	42.5	0
+detect	32	cpp_cpu	89446	0.0	0
+traincnn	16	rs_gpu	1449	0.0	0
+traincnn	16	rs_cpu	2260	0.0	0
+traincnn	16	cpp_cpu	10448	0.0	0

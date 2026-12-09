@@ -12,6 +12,7 @@ pub struct RunArgs {
     pub min_l: i32,
     pub max_reads: Option<i32>,
     pub use_hmm: bool,
+    pub gpu: Option<String>,
 }
 
 /// `extra` lists the optional flags this executable accepts beyond -b -r -i -o -t -q -l -m.
@@ -38,6 +39,7 @@ pub fn parse(argv: &[String], help: &str, extra: &[&str]) -> RunArgs {
         min_l: 100,
         max_reads: None,
         use_hmm: false,
+        gpu: None,
     };
     let mut i = 1;
     while i < argv.len() {
@@ -69,7 +71,7 @@ pub fn parse(argv: &[String], help: &str, extra: &[&str]) -> RunArgs {
                 if v.len() > 1 {
                     throw("InvalidDevice", format!("Invalid GPU device ID (expected single int): {v}"));
                 }
-                eprintln!("Warning: this build has no GPU support; running the model on the CPU.");
+                a.gpu = Some(v);
             }
         }
         i += 2;

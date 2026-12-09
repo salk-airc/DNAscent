@@ -30,5 +30,12 @@
       {"tag": "missing .bam", "cpp_rc": 134, "rs_rc": 1, "stdout_identical": true, "stderr_text_identical": true, "note": "common::throw exits 1 instead of abort()"}
     ]
   },
-  "unit_tests": "cargo test --release see_breaks: mt19937 10000th output (seed 5489) and %g formatting pass"
+  "unit_tests": "cargo test --release see_breaks: mt19937 10000th output (seed 5489) and %g formatting pass",
+  "r9_case": {
+    "question": "Does seeBreaks handle R9-style 8-column forkSense beds like the C++?",
+    "runner": "scripts/node_seebreaks_r9.sh 917 (Slurm job 917, gpu-node4); beds are the synth cpp_beds with column 9 dropped",
+    "rust_binary_sha1": "3a3fc65402834539166b44a0893614051493884e",
+    "cpp_rc": 0, "rs_rc": 0, "n_forks": 12, "stdout_identical": true, "file_identical": true,
+    "stderr": "C++ stderr holds only TensorFlow libcudart loader warnings (388 bytes); Rust stderr empty"
+  }
 }

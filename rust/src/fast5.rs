@@ -1,4 +1,4 @@
-//! fast5 signal loading (fast5.cpp) through libhdf5, opened at run time.
+//! fast5 signal loading (fast5.cpp) through libhdf5: linked into Linux release builds (build.rs), otherwise opened at run time.
 //! hid_t is a 32-bit int before HDF5 1.10 and 64-bit after, so the bindings exist for both widths.
 
 use crate::common::throw;
@@ -36,7 +36,11 @@ fn hdf5() -> &'static Hdf5 {
     H.get_or_init(|| {
         // RTLD_GLOBAL: HDF5 filter plugins such as VBZ resolve the H5 symbols from the global namespace
         let open = |n: &&str| unsafe { libloading::os::unix::Library::open(Some(*n), libc::RTLD_NOW | libc::RTLD_GLOBAL) }.ok().map(Library::from);
-        let lib = LIB_NAMES.iter().find_map(open).unwrap_or_else(|| {
+        // a build that links HDF5 statically (build.rs) carries it in the executable
+        let this = libloading::os::unix::Library::this();
+        let linked = unsafe { this.get::<unsafe extern "C" fn() -> i32>(b"H5open\0") }.is_ok();
+        let lib = if linked { Some(Library::from(this)) } else { LIB_NAMES.iter().find_map(open) };
+        let lib = lib.unwrap_or_else(|| {
             crate::common::fail("fast5 input needs the HDF5 shared library (libhdf5), which was not found on the library path.")
         });
         let (mut maj, mut min, mut rel) = (0 as c_uint, 0 as c_uint, 0 as c_uint);

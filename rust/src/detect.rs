@@ -1,7 +1,7 @@
 //! `DNAscent detect` (detect.cpp): CNN (default) or HMM calls of BrdU and EdU per read.
 
 use crate::alignment::{eventalign, Gauss};
-use crate::cnn::{Model, RAWDEPTH};
+use crate::cnn::{Net, RAWDEPTH};
 use crate::common::{fmt_f, get_ext, reverse_complement, stoi, strip_extension, throw, ProgressBar, VERSION};
 use crate::data_io::{config, exe_path, git_commit, import_reference_pfasta, kmer2index, parse_index, IndexEntry};
 use crate::events::normalise_events;
@@ -38,6 +38,7 @@ struct Args {
     min_q: i32,
     min_l: i32,
     threads: usize,
+    gpu: Option<String>,
 }
 
 fn parse_args(argv: &[String]) -> Args {
@@ -63,6 +64,7 @@ fn parse_args(argv: &[String]) -> Args {
         min_q: 20,
         min_l: 1000,
         threads: 1,
+        gpu: None,
     };
     let mut i = 1;
     while i < argv.len() {
@@ -112,7 +114,7 @@ fn parse_args(argv: &[String]) -> Args {
                 if s.len() > 1 {
                     throw("InvalidDevice", format!("Invalid GPU device ID (expected single int): {s}"));
                 }
-                eprintln!("Warning: this build has no GPU support; running the model on the CPU.");
+                a.gpu = Some(s);
             }
             _ => throw("InvalidOption", format!("Invalid option passed: {flag}")),
         }
@@ -327,7 +329,7 @@ pub fn ll_across_read(r: &mut Read, window: usize) {
     r.hr_detect_out = out;
 }
 
-pub fn run_cnn(r: &mut Read, model: &Model, human_readable: bool) {
+pub fn run_cnn(r: &mut Read, model: &Net, human_readable: bool) {
     let n = r.ref_coord_to_ap.len();
     if n == 0 {
         crate::common::fail("DNAscent: detect.cpp: runCNN: Assertion `sizeSequence > 0' failed.");
@@ -416,7 +418,7 @@ pub fn ref_mismatch_exit(r: &Read) -> ! {
     std::process::exit(1);
 }
 
-fn process(rec: bam::Record, names: &[String], index: &HashMap<String, IndexEntry>, reference: &HashMap<String, String>, model: Option<&Model>, a: &Args) -> Outcome {
+fn process(rec: bam::Record, names: &[String], index: &HashMap<String, IndexEntry>, reference: &HashMap<String, String>, model: Option<&Net>, a: &Args) -> Outcome {
     let mut r = Read::new(rec, names, index, reference);
     if r.ref_mismatch {
         ref_mismatch_exit(&r);
@@ -456,7 +458,7 @@ pub fn open_log(output: &str, suffix: &str) -> std::fs::File {
 pub fn detect_main(argv: &[String]) -> i32 {
     let a = parse_args(argv);
     let index = parse_index(&a.index);
-    let model = if a.use_hmm { None } else { Some(Model::load(&format!("{}{}", exe_path(), config().fn_dnn_model))) };
+    let model = if a.use_hmm { None } else { Some(Net::load(&format!("{}{}", exe_path(), config().fn_dnn_model), a.gpu.as_deref())) };
     let reference = import_reference_pfasta(&a.reference);
 
     print!("Opening bam file... ");

@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 const BN_EPS: f32 = 0.001;
-const HID: usize = 16;
+pub const HID: usize = 16;
 pub const RAWDEPTH: usize = 20;
 
 struct Checkpoint {
@@ -167,9 +167,10 @@ fn find_f64_const(pb: &[u8], rows: usize, cols: usize) -> Vec<f32> {
     pb[i + pat.len()..i + pat.len() + n].chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap()) as f32).collect()
 }
 
-struct Bn {
-    scale: Vec<f32>,
-    offset: Vec<f32>,
+#[derive(Clone)]
+pub(crate) struct Bn {
+    pub(crate) scale: Vec<f32>,
+    pub(crate) offset: Vec<f32>,
 }
 
 impl Bn {
@@ -196,12 +197,13 @@ impl Bn {
     }
 }
 
-struct Conv {
-    k: usize,
-    cin: usize,
-    cout: usize,
-    w: Vec<f32>, // [k][cin][cout]
-    b: Vec<f32>,
+#[derive(Clone)]
+pub(crate) struct Conv {
+    pub(crate) k: usize,
+    pub(crate) cin: usize,
+    pub(crate) cout: usize,
+    pub(crate) w: Vec<f32>, // [k][cin][cout]
+    pub(crate) b: Vec<f32>,
 }
 
 impl Conv {
@@ -233,13 +235,14 @@ fn gemm_acc(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     }
 }
 
-struct SepConv {
-    k: usize,
-    cin: usize,
-    cout: usize,
-    dw: Vec<f32>, // [k][cin]
-    pw: Vec<f32>, // [cin][cout]
-    b: Vec<f32>,
+#[derive(Clone)]
+pub(crate) struct SepConv {
+    pub(crate) k: usize,
+    pub(crate) cin: usize,
+    pub(crate) cout: usize,
+    pub(crate) dw: Vec<f32>, // [k][cin]
+    pub(crate) pw: Vec<f32>, // [cin][cout]
+    pub(crate) b: Vec<f32>,
 }
 
 impl SepConv {
@@ -280,12 +283,13 @@ impl SepConv {
     }
 }
 
-struct Gru {
-    din: usize,
-    w: Vec<f32>,  // [din][48]
-    u: Vec<f32>,  // [16][48]
-    bi: Vec<f32>, // [48]
-    br: Vec<f32>, // [48]
+#[derive(Clone)]
+pub(crate) struct Gru {
+    pub(crate) din: usize,
+    pub(crate) w: Vec<f32>,  // [din][48]
+    pub(crate) u: Vec<f32>,  // [16][48]
+    pub(crate) bi: Vec<f32>, // [48]
+    pub(crate) br: Vec<f32>, // [48]
 }
 
 impl Gru {
@@ -345,23 +349,52 @@ fn gru_step(g: &Gru, xproj: &[f32], h: &mut [f32], mask: &[bool], n: usize, rec:
     }
 }
 
-struct ResBlock {
-    seps: Vec<(SepConv, Bn)>,
-    short: (Conv, Bn),
+#[derive(Clone)]
+pub(crate) struct ResBlock {
+    pub(crate) seps: Vec<(SepConv, Bn)>,
+    pub(crate) short: (Conv, Bn),
 }
 
+#[derive(Clone)]
 pub struct Model {
-    emb_core: Vec<f32>,
-    emb_res: Vec<f32>,
-    gru1: Gru,
-    gru2: Gru,
-    conv1: (Conv, Bn),
-    blocks: Vec<ResBlock>,
-    conv2: (Conv, Bn),
-    conv3: (Conv, Bn),
-    conv4: Conv,
-    dense_w: Vec<f32>,
-    dense_b: Vec<f32>,
+    pub(crate) emb_core: Vec<f32>,
+    pub(crate) emb_res: Vec<f32>,
+    pub(crate) gru1: Gru,
+    pub(crate) gru2: Gru,
+    pub(crate) conv1: (Conv, Bn),
+    pub(crate) blocks: Vec<ResBlock>,
+    pub(crate) conv2: (Conv, Bn),
+    pub(crate) conv3: (Conv, Bn),
+    pub(crate) conv4: Conv,
+    pub(crate) dense_w: Vec<f32>,
+    pub(crate) dense_b: Vec<f32>,
+}
+
+/// The detect CNN on the CPU or, with --GPU, on a CUDA device.
+pub enum Net {
+    Cpu(Model),
+    Gpu(crate::gpu::Gpu),
+}
+
+impl Net {
+    /// `gpu` is the --GPU argument. If the device cannot be used the model runs on the CPU, as TensorFlow's soft placement does.
+    pub fn load(dir: &str, gpu: Option<&str>) -> Net {
+        let m = Model::load(dir);
+        let Some(d) = gpu else { return Net::Cpu(m) };
+        match d.parse::<i32>().map_err(|_| format!("invalid device {d}")).and_then(|o| crate::gpu::Gpu::new(&m, o)) {
+            Ok(g) => Net::Gpu(g),
+            Err(e) => {
+                eprintln!("Warning: could not use GPU {d} ({e}); running the model on the CPU.");
+                Net::Cpu(m)
+            }
+        }
+    }
+    pub fn predict(&self, core: &[u32], res: &[u32], sig: &[f32]) -> Vec<f32> {
+        match self {
+            Net::Cpu(m) => m.predict(core, res, sig),
+            Net::Gpu(g) => g.predict(core, res, sig),
+        }
+    }
 }
 
 impl Model {

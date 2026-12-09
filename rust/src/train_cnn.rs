@@ -1,7 +1,7 @@
 //! `DNAscent trainCNN` (trainCNN.cpp): eventalign output annotated with CNN or HMM calls.
 
 use crate::alignment::{eventalign, Outcome};
-use crate::cnn::Model;
+use crate::cnn::Net;
 use crate::data_io::{config, exe_path};
 use crate::detect::{ll_across_read, load_signal, open_log, passing_records, run_cnn, target_names};
 use crate::reads::Read;
@@ -29,7 +29,7 @@ Please submit bug reports to GitHub Issues (https://github.com/MBoemo/DNAscent/i
 pub fn train_cnn_main(argv: &[String]) -> i32 {
     let a = crate::runargs::parse(argv, HELP, &["--HMM", "--GPU"]);
     let index = crate::data_io::parse_index(&a.index);
-    let model = Model::load(&format!("{}{}", exe_path(), config().fn_dnn_model));
+    let model = Net::load(&format!("{}{}", exe_path(), config().fn_dnn_model), a.gpu.as_deref());
     let reference = crate::data_io::import_reference_pfasta(&a.reference);
     let f = std::fs::File::create(&a.output).unwrap_or_else(|_| crate::common::throw("IOerror", format!("Could not open file: {}", a.output)));
     let mut out = std::io::BufWriter::new(f);

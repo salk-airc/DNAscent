@@ -6,6 +6,7 @@ mod detect;
 mod events;
 mod fast5;
 mod fork_sense;
+mod gpu;
 mod hts;
 mod index;
 mod iod;
