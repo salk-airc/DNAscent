@@ -1,7 +1,8 @@
-//! CUDA inference for the detect CNN: the layers of cnn.rs in FP32, batched across reads on one device.
-//! Kernels (src/kernels.cu) ship as PTX that the driver JIT-compiles, and only libcuda is loaded at run time, so the
-//! binary builds without CUDA and needs nothing on the GPU machine beyond the NVIDIA driver. One thread owns the
-//! device; workers queue reads and block for their result, and the GPU takes every read waiting at each batch.
+//! GPU inference for the detect CNN: the layers of cnn.rs in FP32, batched across reads on one device.
+//! NVIDIA GPUs run through CUDA: kernels (src/kernels.cu) ship as PTX that the driver JIT-compiles, and only libcuda is
+//! loaded at run time, so the binary builds without CUDA and needs nothing on the GPU machine beyond the NVIDIA driver.
+//! Other GPUs (AMD, Intel, Apple) run the same network through wgpu on Vulkan or Metal (src/webgpu.rs). One thread owns
+//! the device; workers queue reads and block for their result, and the GPU takes every read waiting at each batch.
 
 use crate::cnn::{Model, HID, RAWDEPTH};
 use libloading::os::unix::Library;
@@ -10,16 +11,22 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 /// Rows (positions plus zero gaps) per batch. Activations take ROWS * 256 floats per buffer.
-const ROWS: usize = 1 << 16;
+pub(crate) const ROWS: usize = 1 << 16;
 /// Zero rows before, between and after segments; at least the widest 'same' padding (k = 17).
-const GAP: usize = 8;
+pub(crate) const GAP: usize = 8;
 /// Reads longer than TILE + 2 * MARGIN run as tiles; each output depends on at most 124 positions either side.
 const TILE: usize = 16384;
 const MARGIN: usize = 128;
 
 const PTX: &str = include_str!("kernels.ptx");
 
-type Res = Result<(), String>;
+pub(crate) type Res = Result<(), String>;
+
+/// One device that runs the network over a packed batch: `rows` rows of signal, k-mer indices and the valid mask in,
+/// [rows, 3] probabilities out.
+pub(crate) trait Backend {
+    fn run(&mut self, rows: usize, sig: &[f32], core: &[i32], res: &[i32], valid: &[u8], out: &mut [f32]) -> Res;
+}
 type Ptr = u64;
 
 struct Api {
@@ -107,6 +114,7 @@ struct DBn {
 }
 
 struct Device {
+    name: String,
     api: Api,
     f_gemm: *mut c_void,
     f_gru: *mut c_void,
@@ -187,6 +195,7 @@ impl Device {
             blocks.push((seps, (conv(&blk.short.0)?, bn(&blk.short.1)?)));
         }
         Ok(Device {
+            name: device_name(&api._libs[0], dev),
             f_gemm,
             f_gru,
             f_dw,
@@ -298,7 +307,28 @@ fn tiles(n: usize) -> Vec<(usize, usize, usize, usize)> {
     }).collect()
 }
 
-fn serve(dev: Device, rx: Receiver<Job>) {
+impl Backend for Device {
+    fn run(&mut self, rows: usize, sig: &[f32], core: &[i32], res: &[i32], valid: &[u8], out: &mut [f32]) -> Res {
+        self.api.upload(self.sig, sig)?;
+        self.api.upload(self.core, core)?;
+        self.api.upload(self.res, res)?;
+        self.api.upload(self.valid, valid)?;
+        self.forward(rows)?;
+        self.api.check(unsafe { (self.api.cu_memcpy_dtoh)(out.as_mut_ptr() as *mut c_void, self.out, rows * 12) }, "cuMemcpyDtoH")?;
+        self.api.check(unsafe { (self.api.cu_ctx_synchronize)() }, "cuCtxSynchronize")
+    }
+}
+
+fn device_name(cuda: &Library, dev: c_int) -> String {
+    let mut buf = [0 as c_char; 256];
+    let get: Result<unsafe extern "C" fn(*mut c_char, c_int, c_int) -> c_int, _> = unsafe { cuda.get(b"cuDeviceGetName\0") }.map(|f| *f);
+    match get {
+        Ok(f) if unsafe { f(buf.as_mut_ptr(), 256, dev) } == 0 => unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned(),
+        _ => "NVIDIA GPU".into(),
+    }
+}
+
+fn serve(mut dev: Box<dyn Backend>, rx: Receiver<Job>) {
     let mut sig = vec![0f32; ROWS * RAWDEPTH];
     let mut core = vec![0i32; ROWS];
     let mut res = vec![0i32; ROWS];
@@ -338,16 +368,7 @@ fn serve(dev: Device, rx: Receiver<Job>) {
             }
         }
         valid[rows - GAP..rows].fill(0);
-        let mut run = || -> Res {
-            dev.api.upload(dev.sig, &sig[..rows * RAWDEPTH])?;
-            dev.api.upload(dev.core, &core[..rows])?;
-            dev.api.upload(dev.res, &res[..rows])?;
-            dev.api.upload(dev.valid, &valid[..rows])?;
-            dev.forward(rows)?;
-            dev.api.check(unsafe { (dev.api.cu_memcpy_dtoh)(out.as_mut_ptr() as *mut c_void, dev.out, rows * 12) }, "cuMemcpyDtoH")?;
-            dev.api.check(unsafe { (dev.api.cu_ctx_synchronize)() }, "cuCtxSynchronize")
-        };
-        if let Err(e) = run() {
+        if let Err(e) = dev.run(rows, &sig[..rows * RAWDEPTH], &core[..rows], &res[..rows], &valid[..rows], &mut out[..rows * 3]) {
             crate::common::fail(format!("GPU error: {e}"));
         }
         for (ji, ti, base) in placed {
@@ -367,18 +388,57 @@ fn serve(dev: Device, rx: Receiver<Job>) {
 }
 
 pub struct Gpu {
-    tx: Sender<Job>,
+    tx: Option<Sender<Job>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Gpu {
+    /// Closes the queue and waits for the device thread to release the device: the NVIDIA Vulkan driver crashes if
+    /// process exit tears it down while a device is still alive.
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Opens GPU `ordinal`: CUDA device `ordinal` (after CUDA_VISIBLE_DEVICES) if the NVIDIA driver is present, otherwise
+/// the `ordinal`-th hardware Vulkan or Metal adapter. DNASCENT_GPU_BACKEND=cuda or wgpu allows only that backend.
+fn open_backend(m: &Model, ordinal: i32) -> Result<(Box<dyn Backend>, String), String> {
+    let only = std::env::var("DNASCENT_GPU_BACKEND").unwrap_or_default();
+    let mut errs = Vec::new();
+    if only != "wgpu" {
+        match Device::new(m, ordinal) {
+            Ok(d) => {
+                let name = format!("{} (CUDA)", d.name);
+                return Ok((Box::new(d), name));
+            }
+            Err(e) => errs.push(format!("CUDA: {e}")),
+        }
+    }
+    if only != "cuda" {
+        match crate::webgpu::Device::new(m, ordinal) {
+            Ok(d) => {
+                let name = d.name.clone();
+                return Ok((Box::new(d), name));
+            }
+            Err(e) => errs.push(format!("wgpu: {e}")),
+        }
+    }
+    Err(errs.join("; "))
 }
 
 impl Gpu {
-    /// Sets up `ordinal` (after CUDA_VISIBLE_DEVICES) and starts the thread that owns it.
+    /// Opens GPU `ordinal` (see open_backend) and starts the thread that owns it.
     pub fn new(m: &Model, ordinal: i32) -> Result<Gpu, String> {
         let (ready_tx, ready_rx) = channel();
         let (tx, rx) = channel::<Job>();
         // the device thread loads the weights itself: CUDA contexts are current per thread
         let weights = m.clone();
-        std::thread::spawn(move || match Device::new(&weights, ordinal) {
-            Ok(d) => {
+        let thread = std::thread::spawn(move || match open_backend(&weights, ordinal) {
+            Ok((d, name)) => {
+                eprintln!("Running the model on {name}.");
                 let _ = ready_tx.send(Ok(()));
                 serve(d, rx);
             }
@@ -387,7 +447,7 @@ impl Gpu {
             }
         });
         ready_rx.recv().map_err(|e| e.to_string())??;
-        Ok(Gpu { tx })
+        Ok(Gpu { tx: Some(tx), thread: Some(thread) })
     }
 
     pub fn predict(&self, core: &[u32], res: &[u32], sig: &[f32]) -> Vec<f32> {
@@ -395,7 +455,7 @@ impl Gpu {
         assert_eq!(sig.len(), n * RAWDEPTH);
         let (tx, rx) = channel();
         let job = Job { core: core.to_vec(), res: res.to_vec(), sig: sig.to_vec(), out: vec![0.0; n * 3], tiles: tiles(n), next: 0, done: 0, tx };
-        self.tx.send(job).expect("GPU thread stopped");
+        self.tx.as_ref().unwrap().send(job).expect("GPU thread stopped");
         rx.recv().expect("GPU thread stopped")
     }
 }

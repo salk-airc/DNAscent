@@ -1,0 +1,1 @@
+{"reads_a": 27, "reads_b": 27, "reads_common": 27, "header_mismatch": 0, "rows_a": 55115, "rows_b": 55115, "coord_mismatch": 0, "max_abs_diff": 3.0000000000030003e-06, "n_diff_gt_tol": 0, "n_str_diff": 1989}

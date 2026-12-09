@@ -19,6 +19,7 @@ rayon = "1.10"
 matrixmultiply = "0.3"
 libloading = "0.8"
 libc = "0.2"
+wgpu = { version = "30", default-features = false, features = ["std", "metal", "vulkan", "wgsl"] }
 
 [profile.release]
 opt-level = 3

@@ -1,0 +1,5 @@
+run	backend	ms	rc	reads
+big	cuda	4509	0	675
+varied	cuda	169633	0	40500
+big	wgpu	4803	0	675
+varied	wgpu	172542	0	40500

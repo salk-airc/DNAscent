@@ -47,6 +47,11 @@ LABEL org.opencontainers.image.title="DNAscent" \
       org.opencontainers.image.documentation="https://dnascent.readthedocs.io" \
       org.opencontainers.image.version="${DNASCENT_VERSION}"
 
+# Vulkan loader and Mesa drivers for --GPU on AMD and Intel GPUs. NVIDIA GPUs use CUDA from the host driver; the ICD
+# manifest and libXext let Vulkan reach them too when the host driver's libGLX_nvidia is mounted (apptainer --nv)
+RUN apt-get update && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers libxext6 && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /etc/vulkan/icd.d && echo '{"file_format_version": "1.0.1", "ICD": {"library_path": "libGLX_nvidia.so.0", "api_version": "1.3"}}' > /etc/vulkan/icd.d/nvidia_icd.json
+
 # DNAscent finds pore_models/ and dnn_models/ by walking up from its own path
 COPY --from=build /src/rust/target/release/DNAscent /app/DNAscent/bin/DNAscent
 COPY pore_models /app/DNAscent/pore_models

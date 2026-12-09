@@ -8,7 +8,7 @@ DNAscent v4.2.1 supports sequencing data collected on Oxford Nanopore R10.4.1 fl
 DNAscent is under active development by the [Boemo Group](https://www.boemogroup.org/) based in the [Department of Pathology, University of Cambridge](https://www.path.cam.ac.uk/).
 
 ## Container Image
-The container image runs the Rust implementation of DNAscent in `rust/`, which makes the same calls as DNAscent 4.2.1. With `--GPU`, it runs on NVIDIA GPUs from the Maxwell generation onward, and the host needs only the NVIDIA driver: the image has no CUDA libraries.
+The container image runs the Rust implementation of DNAscent in `rust/`, which makes the same calls as DNAscent 4.2.1. `--GPU` works with NVIDIA, AMD and Intel GPUs. NVIDIA GPUs from the Maxwell generation onward run through CUDA, and the host needs only the NVIDIA driver because the image has no CUDA libraries. Other GPUs run through Vulkan with the Mesa drivers in the image. To force one path, set `DNASCENT_GPU_BACKEND=cuda` or `DNASCENT_GPU_BACKEND=wgpu`.
 
 On a cluster with Apptainer:
 ```shell
@@ -25,6 +25,17 @@ docker build -t dnascent .
 apptainer build DNAscent.sif DNAscent.def
 ```
 The Apptainer build needs no root on systems with fakeroot or user namespaces.
+
+Apptainer passes AMD and Intel GPUs into the container without extra flags. Docker needs the device and its group: add `--device /dev/dri --group-add "$(getent group render | cut -d: -f3)"` to the `docker run` line in place of `--gpus all`.
+
+## Running on a Mac
+Containers on macOS cannot reach the GPU, so build DNAscent natively instead. On Apple silicon, `--GPU 0` then runs the model on the Apple GPU through Metal. With [Rust](https://rustup.rs) installed:
+```shell
+git clone https://github.com/salk-airc/DNAscent.git
+cd DNAscent/rust && cargo build --release
+./target/release/DNAscent detect -b alignment.bam -r reference.fasta -i index.dnascent -o detect.bam --GPU 0
+```
+DNAscent looks for its models in the folders above the binary, so keep the binary inside the checkout.
 
 ## Building from Source
 Clone the DNAscent repository with the recursive flag so that the dependencies are cloned as well.
