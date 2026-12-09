@@ -1,0 +1,9 @@
+case	a	b	result
+detect_t16	rs_cpu	rs_gpu	{"reads_a": 27, "reads_b": 27, "reads_common": 27, "header_mismatch": 0, "rows_a": 55115, "rows_b": 55115, "coord_mismatch": 0, "max_abs_diff": 2.9999999999752447e-06, "n_diff_gt_tol": 0, "n_str_diff": 1300}
+detect_t16	cpp_cpu	rs_gpu	{"reads_a": 27, "reads_b": 27, "reads_common": 27, "header_mismatch": 0, "rows_a": 55115, "rows_b": 55115, "coord_mismatch": 0, "max_abs_diff": 3.000000000030756e-06, "n_diff_gt_tol": 0, "n_str_diff": 1953}
+detect_t16	cpp_cpu	cpp_gpu	{"reads_a": 27, "reads_b": 27, "reads_common": 27, "header_mismatch": 0, "rows_a": 55115, "rows_b": 55115, "coord_mismatch": 0, "max_abs_diff": 0.015569999999999973, "n_diff_gt_tol": 83354, "n_str_diff": 108852}
+detect_t32	rs_cpu	rs_gpu	{"reads_a": 27, "reads_b": 27, "reads_common": 27, "header_mismatch": 0, "rows_a": 55115, "rows_b": 55115, "coord_mismatch": 0, "max_abs_diff": 2.9999999999752447e-06, "n_diff_gt_tol": 0, "n_str_diff": 1300}
+detect_t32	cpp_cpu	rs_gpu	{"reads_a": 27, "reads_b": 27, "reads_common": 27, "header_mismatch": 0, "rows_a": 55115, "rows_b": 55115, "coord_mismatch": 0, "max_abs_diff": 3.000000000030756e-06, "n_diff_gt_tol": 0, "n_str_diff": 1953}
+detect_t32	cpp_cpu	cpp_gpu	{"reads_a": 27, "reads_b": 27, "reads_common": 27, "header_mismatch": 0, "rows_a": 55115, "rows_b": 55115, "coord_mismatch": 0, "max_abs_diff": 0.015569999999999973, "n_diff_gt_tol": 83354, "n_str_diff": 108852}
+traincnn_t16	rs_cpu	rs_gpu	{"reads_a": 13, "reads_b": 13, "reads_common": 13, "rows": 1068796, "row_count_mismatch": 0, "max_abs_diff": 2.000000000002e-06, "n_diff_gt_tol": 0, "n_text_diff": 0}
+traincnn_t16	cpp_cpu	rs_gpu	{"reads_a": 13, "reads_b": 13, "reads_common": 13, "rows": 1068796, "row_count_mismatch": 0, "max_abs_diff": 3.0000000000030003e-06, "n_diff_gt_tol": 0, "n_text_diff": 0}

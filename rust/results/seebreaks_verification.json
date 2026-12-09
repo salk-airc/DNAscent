@@ -1,0 +1,41 @@
+{
+  "subcommand": "seeBreaks",
+  "rust_file": "rust-seebreaks/src/see_breaks.rs",
+  "rust_binary_sha1": "4072a373b6915edde6c2eddeced9fdb608035a0c",
+  "comparison": "stdout: cmp; output file: diff after dropping #SystemStartTime and #Software lines (#Software is the C++ build path './' vs the Rust exe root)",
+  "node_cases": {
+    "host": "gpu-node5 via srun --jobid=901 --overlap -n 1 -c 12, launched from gpu-node4, cwd ~/dnascent-port/cppbundle",
+    "script": "rust-seebreaks/scripts/node_seebreaks.sh",
+    "cpp_cmd": "./run.sh seeBreaks -l ~/dnascent-port/synth/cpp_beds/leftForks_DNAscent_forkSense.bed -r ~/dnascent-port/synth/cpp_beds/rightForks_DNAscent_forkSense.bed -a ~/dnascent-port/synth/cpp_beds/BrdU_DNAscent_forkSense.bed -d <D> -o ~/dnascent-port/seebreaks/out/cpp_<tag>.seeBreaks",
+    "rs_cmd": "lib/ld-linux-x86-64.so.2 --library-path lib rs/DNAscent_seebreaks seeBreaks <same args> -o ~/dnascent-port/seebreaks/out/rs_<tag>.seeBreaks",
+    "cases": [
+      {"tag": "detect", "D": "~/dnascent-port/synth/synth.detect", "n_forks": 12, "stdout_identical": true, "file_identical": true,
+       "cpp_ms": [2478, 2461, 2479], "rs_ms": [618, 617, 586], "cpp_threads": 1, "rs_threads": 12},
+      {"tag": "bam", "D": "~/dnascent-port/seebreaks/in/synth_reads.bam (BAM of the synth.detect reads, see below)", "n_forks": 12, "stdout_identical": true, "file_identical": true,
+       "cpp_ms": [1611, 1621, 1606], "rs_ms": [85, 73, 94], "cpp_threads": 1, "rs_threads": 12},
+      {"tag": "mybeds", "D": "~/dnascent-port/synth/synth.detect", "beds": "~/dnascent-port/seebreaks/in/*_DNAscent_forkSense.bed (scripts/seebreaks_inputs.py)", "n_forks": 363,
+       "stdout_identical": true, "file_identical": true, "cpp_ms": [3476], "rs_ms": [795], "cpp_threads": 1, "rs_threads": 12}
+    ],
+    "stderr": "C++ stderr holds only TensorFlow/loader noise from the bundle (609 bytes); Rust stderr empty"
+  },
+  "local_cases": {
+    "host": "rsbuild container (x86_64 emulated on macOS), so times are not comparable",
+    "cpp_reference": "src/seeBreaks.cpp compiled unchanged with g++ 9.4 -O2 -std=c++14 (same compiler as the 4.2.1 release) plus a shim for split/get_ext/getRefEnd: rust-seebreaks/scratch/cppref/ (the release binary cannot start here: TensorFlow needs AVX)",
+    "runner": "rust-seebreaks/scratch/run1.sh <cpp|rs> <detect path> <tag>",
+    "inputs": "rust-seebreaks/scratch/in/ from scripts/seebreaks_inputs.py (seed 20261208) on rust/testdata/work/synth/synth.detect; BAM from scripts/sam2bam.c",
+    "cases": [
+      {"tag": "detect", "stdout_identical": true, "stderr_identical": true, "file_identical": true},
+      {"tag": "bam (synth_reads.bam)", "stdout_identical": true, "stderr_identical": true, "file_identical": true, "same_as_detect_case": true},
+      {"tag": "realbam (rust/testdata/work/rust_out/cpp_mod.bam, real C++ modBAM; no read passes minReadLength)", "cpp_rc": 139, "rs_rc": 139, "stdout_identical": true, "stderr_identical": true},
+      {"tag": "missing .bam", "cpp_rc": 134, "rs_rc": 1, "stdout_identical": true, "stderr_text_identical": true, "note": "common::throw exits 1 instead of abort()"}
+    ]
+  },
+  "unit_tests": "cargo test --release see_breaks: mt19937 10000th output (seed 5489) and %g formatting pass",
+  "r9_case": {
+    "question": "Does seeBreaks handle R9-style 8-column forkSense beds like the C++?",
+    "runner": "scripts/node_seebreaks_r9.sh 917 (Slurm job 917, gpu-node4); beds are the synth cpp_beds with column 9 dropped",
+    "rust_binary_sha1": "3a3fc65402834539166b44a0893614051493884e",
+    "cpp_rc": 0, "rs_rc": 0, "n_forks": 12, "stdout_identical": true, "file_identical": true,
+    "stderr": "C++ stderr holds only TensorFlow libcudart loader warnings (388 bytes); Rust stderr empty"
+  }
+}
