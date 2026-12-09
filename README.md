@@ -8,15 +8,23 @@ DNAscent v4.2.1 supports sequencing data collected on Oxford Nanopore R10.4.1 fl
 DNAscent is under active development by the [Boemo Group](https://www.boemogroup.org/) based in the [Department of Pathology, University of Cambridge](https://www.path.cam.ac.uk/).
 
 ## Container Image
-The recommended way to run DNAscent is via our supported container image, which is hosted on the GitHub Container Registry: https://github.com/MBoemo/DNAscent/pkgs/container/dnascent
-You can obtain the latest image with Singularity/Apptainer by running:
+The container image runs the Rust implementation of DNAscent in `rust/`, which makes the same calls as DNAscent 4.2.1. With `--GPU`, it runs on NVIDIA GPUs from the Maxwell generation onward, and the host needs only the NVIDIA driver: the image has no CUDA libraries.
+
+On a cluster with Apptainer:
 ```shell
-singularity pull DNAscent.sif docker://ghcr.io/mboemo/dnascent:4.2.1
+apptainer pull DNAscent.sif docker://ghcr.io/salk-airc/dnascent:latest
+apptainer run --nv DNAscent.sif detect -b alignment.bam -r reference.fasta -i index.dnascent -o detect.bam --GPU 0
 ```
-The same image can also be pulled with Docker:
+With Docker (`--gpus` needs the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)), the current directory is mounted at `/data`, so use paths relative to it:
 ```shell
-docker pull ghcr.io/mboemo/dnascent:4.2.1
+docker run --rm --gpus all -u "$(id -u):$(id -g)" -v "$PWD":/data ghcr.io/salk-airc/dnascent:latest detect -b alignment.bam -r reference.fasta -i index.dnascent -o detect.bam --GPU 0
 ```
+To build the image from this checkout, run one of these from the top of the repository:
+```shell
+docker build -t dnascent .
+apptainer build DNAscent.sif DNAscent.def
+```
+The Apptainer build needs no root on systems with fakeroot or user namespaces.
 
 ## Building from Source
 Clone the DNAscent repository with the recursive flag so that the dependencies are cloned as well.

@@ -1,0 +1,45 @@
+{
+ "runs": {
+  "index": {
+   "ms": 225,
+   "rc": 0
+  },
+  "gpu": {
+   "ms": 5262,
+   "rc": 0
+  },
+  "cpp_cpu": {
+   "ms": 91931,
+   "rc": 0
+  },
+  "long": {
+   "ms": 226770,
+   "rc": 0
+  }
+ },
+ "compare": {
+  "reads_a": 27,
+  "reads_b": 27,
+  "reads_common": 27,
+  "header_mismatch": 0,
+  "rows_a": 55115,
+  "rows_b": 55115,
+  "coord_mismatch": 0,
+  "max_abs_diff": 3.000000000030756e-06,
+  "n_diff_gt_tol": 0,
+  "n_str_diff": 1953
+ },
+ "long": {
+  "reads": 40500,
+  "copies_differing": 0,
+  "util_samples": 217,
+  "util_mean": 78.99078341013825,
+  "util_quarters": [
+   77.79629629629629,
+   78.83333333333333,
+   80.62962962962963,
+   78.79629629629629
+  ],
+  "mem_max_mib": 625.0
+ }
+}

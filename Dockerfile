@@ -1,79 +1,61 @@
-# DNAscent container image.
+# DNAscent container image, built from this checkout with the Rust implementation in rust/.
 #
-# This mirrors DNAscent.def and produces an OCI/Docker image that can be run
-# directly with Docker or pulled by Apptainer/Singularity, e.g.:
-#   singularity pull DNAscent.sif docker://ghcr.io/mboemo/dnascent:4.2.1
+# The image holds no CUDA libraries: for --GPU the host needs only an NVIDIA driver, which
+# `docker run --gpus all` and `apptainer run --nv` bring into the container.
 #
-# DNAscent is software for detecting regions of BrdU and EdU incorporation in
-# Oxford Nanopore reads.
-#   Source: https://github.com/MBoemo/DNAscent
+#   docker build -t dnascent .
+#   docker run --rm --gpus all -u "$(id -u):$(id -g)" -v "$PWD":/data dnascent detect -b alignment.bam -r reference.fasta -i index.dnascent -o detect.bam --GPU 0
+#   apptainer build DNAscent.sif docker-daemon://dnascent:latest
+#
+# DNAscent is software for detecting regions of BrdU and EdU incorporation in Oxford Nanopore reads.
 #   Documentation: https://dnascent.readthedocs.io
-#   Web: https://www.boemogroup.org/
-FROM nvidia/cuda:11.0.3-cudnn8-devel-ubuntu20.04
+FROM rust:1.99.1-bookworm AS build
 
-# The DNAscent git tag/branch to build (e.g. 4.2.1). Passed in by CI on release.
-ARG DNASCENT_VERSION=master
+# HDF5 1.8.14 linked into the binary, as in the C++ build, so fast5 input needs no system HDF5
+ARG HDF5_URL=https://support.hdfgroup.org/ftp/HDF5/releases/hdf5-1.8/hdf5-1.8.14/src/hdf5-1.8.14.tar.gz
+ARG HDF5_SHA256=1dbefeeef7f591897c632b2b090db96bb8d35ad035beaa36bc39cb2bc67e0639
+RUN mkdir -p /src/hdf5 && cd /src/hdf5 \
+    && curl -fsSL -o hdf5.tar.gz "$HDF5_URL" \
+    && echo "$HDF5_SHA256  hdf5.tar.gz" | sha256sum -c - \
+    && tar -xzf hdf5.tar.gz --strip-components=1 \
+    && ./configure --prefix=/opt/hdf5 --enable-threadsafe --disable-shared --with-pic \
+    && make -j"$(nproc)" && make install
+
+# VBZ compression plugin for compressed fast5 files
+ARG VBZ_URL=https://github.com/nanoporetech/vbz_compression/releases/download/v1.0.1/ont-vbz-hdf-plugin-1.0.1-Linux-x86_64.tar.gz
+ARG VBZ_SHA256=3d55d28cbc15e11c80b338a7ac18d9b84adb22de0c6a2dcc5e7007bdb62a6404
+RUN mkdir -p /opt/vbz && cd /opt/vbz \
+    && curl -fsSL -o vbz.tar.gz "$VBZ_URL" \
+    && echo "$VBZ_SHA256  vbz.tar.gz" | sha256sum -c - \
+    && tar -xzf vbz.tar.gz --strip-components=1 && rm vbz.tar.gz
+
+# rust-htslib generates its bindings with bindgen, which needs libclang
+RUN apt-get update && apt-get install -y --no-install-recommends libclang-dev && rm -rf /var/lib/apt/lists/*
+
+COPY rust /src/rust
+WORKDIR /src/rust
+RUN DNASCENT_HDF5_STATIC=/opt/hdf5/lib cargo build --release --locked
+
+FROM debian:bookworm-slim
+
+# The release tag, passed in by CI
+ARG DNASCENT_VERSION=dev
 
 LABEL org.opencontainers.image.title="DNAscent" \
       org.opencontainers.image.description="Software for detecting regions of BrdU and EdU incorporation in Oxford Nanopore reads." \
-      org.opencontainers.image.source="https://github.com/MBoemo/DNAscent" \
+      org.opencontainers.image.source="https://github.com/salk-airc/DNAscent" \
       org.opencontainers.image.documentation="https://dnascent.readthedocs.io" \
-      org.opencontainers.image.url="https://www.boemogroup.org/" \
       org.opencontainers.image.version="${DNASCENT_VERSION}"
 
-ENV DEBIAN_FRONTEND=noninteractive \
-    TZ=Europe/London
+# DNAscent finds pore_models/ and dnn_models/ by walking up from its own path
+COPY --from=build /src/rust/target/release/DNAscent /app/DNAscent/bin/DNAscent
+COPY pore_models /app/DNAscent/pore_models
+COPY dnn_models /app/DNAscent/dnn_models
+COPY --from=build /opt/vbz/usr/local/hdf5/lib/plugin /app/vbz
 
-# Install system packages
-RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone \
-    && apt-get update \
-    && apt-get install -y tzdata \
-    && apt-get install -y \
-        lzma-dev \
-        build-essential \
-        liblzma-dev \
-        libbz2-dev \
-        libbsd-dev \
-        wget \
-        git \
-        zlib1g-dev \
-        libncurses5-dev \
-        libgdbm-dev \
-        libnss3-dev \
-        libssl-dev \
-        libreadline-dev \
-        libffi-dev \
-        libsqlite3-dev \
-        python3 \
-        python3-pip \
-        libboost-all-dev \
-        cmake \
-    && rm -rf /var/lib/apt/lists/*
+ENV PATH=/app/DNAscent/bin:$PATH \
+    HDF5_PLUGIN_PATH=/app/vbz \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
 
-# Install conan
-RUN pip3 install "conan<2" build
-
-# Clone and compile DNAscent
-RUN mkdir -p /app \
-    && cd /app \
-    && git clone --recursive --branch "${DNASCENT_VERSION}" https://github.com/MBoemo/DNAscent.git \
-    && cd DNAscent \
-    && make
-
-# Install vbz plugin
-RUN mkdir -p /plugin \
-    && cd /plugin \
-    && wget https://github.com/nanoporetech/vbz_compression/releases/download/v1.0.1/ont-vbz-hdf-plugin-1.0.1-Linux-x86_64.tar.gz \
-    && tar -xf ont-vbz-hdf-plugin-1.0.1-Linux-x86_64.tar.gz \
-    && rm ont-vbz-hdf-plugin-1.0.1-Linux-x86_64.tar.gz
-
-# cuda paths and vbz plugin path
-ENV CUDA_HOME=/usr/local/cuda \
-    CUDA_PATH=/usr/local/cuda \
-    CPATH=/usr/local/cuda/include \
-    LIBRARY_PATH=/usr/local/cuda/lib64 \
-    LD_LIBRARY_PATH=/usr/local/cuda/lib64 \
-    PATH=/usr/local/cuda/bin:/app/DNAscent/bin:$PATH \
-    HDF5_PLUGIN_PATH=/plugin/ont-vbz-hdf-plugin-1.0.1-Linux/usr/local/hdf5/lib/plugin
-
-ENTRYPOINT ["/app/DNAscent/bin/DNAscent"]
+WORKDIR /data
+ENTRYPOINT ["DNAscent"]
