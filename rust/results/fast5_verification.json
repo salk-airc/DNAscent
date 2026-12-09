@@ -1,0 +1,13 @@
+{
+  "question": "Does the Rust build read fast5 (plain and VBZ) like the C++ 4.2.1 build?",
+  "inputs": "rust/testdata/work/fast5/{plain,vbz}/{can,mod}_reads.fast5, written by scripts/raw2fast5.c from the Remora pod5 samples; remora/{can,mod}_mappings.bam; ref.fa",
+  "runner": "scripts/node_fast5.sh 901 (Slurm allocation 901, gpu-node5, -t 4), compare_detect.py with tol 1e-5",
+  "libhdf5_for_rust": "libhdf5.so.9 (1.8.14) and libvbz_hdf_plugin.so from the official image, HDF5_PLUGIN_PATH set for both builds",
+  "index": {"plain": "byte-identical", "vbz": "byte-identical"},
+  "detect": {
+    "plain_can": {"reads": 14, "rows": 25576, "coord_mismatch": 0, "max_abs_diff": 4e-06, "n_str_diff": 891},
+    "plain_mod": {"reads": 13, "rows": 29544, "coord_mismatch": 0, "max_abs_diff": 3e-06, "n_str_diff": 1121},
+    "vbz_can": {"reads": 14, "rows": 25576, "coord_mismatch": 0, "max_abs_diff": 4e-06, "n_str_diff": 891},
+    "vbz_mod": {"reads": 13, "rows": 29544, "coord_mismatch": 0, "max_abs_diff": 3e-06, "n_str_diff": 1121}
+  }
+}

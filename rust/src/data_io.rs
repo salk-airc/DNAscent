@@ -1,0 +1,273 @@
+use crate::common::{atof, exit_failure_stdout, fail};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+pub type PoreModel = Vec<(f64, f64)>;
+
+pub struct HmmTransitionProbs {
+    pub external_d2d: f64,
+    pub external_d2m: f64,
+    pub external_i2m: f64,
+    pub external_m2d: f64,
+    pub internal_m2i: f64,
+    pub internal_i2i: f64,
+}
+
+pub struct AdaptiveBandedParams {
+    pub min_average_log_emission: f64,
+    pub max_gap_threshold: i32,
+    pub bandwidth: i32,
+}
+
+pub struct Config {
+    pub kmer_len: usize,
+    pub window_length_align: usize,
+    pub fn_dnn_model: &'static str,
+    pub pore_model: PoreModel,
+    pub analogue_model: PoreModel,
+    pub unlabelled_model: PoreModel,
+    pub hmm: HmmTransitionProbs,
+    pub banded: AdaptiveBandedParams,
+}
+
+static CONFIG: OnceLock<Config> = OnceLock::new();
+
+pub fn config() -> &'static Config {
+    CONFIG.get_or_init(|| {
+        let k = 9;
+        Config {
+            kmer_len: k,
+            window_length_align: 50,
+            fn_dnn_model: "dnn_models/detect_model_BrdUEdU_DNAr10_4_1/",
+            pore_model: import_pore_model_static_stdv("r10.4.1_400bps.nucleotide.9mer.model", k),
+            unlabelled_model: import_pore_model_fit_stdv("r10.4.1_unlabelled_gaussian.model", k),
+            analogue_model: import_pore_model_fit_stdv("r10.4.1_BrdU_gaussian.model", k),
+            hmm: HmmTransitionProbs {
+                external_d2d: 0.3,
+                external_d2m: 0.7,
+                external_i2m: 0.999,
+                external_m2d: 0.0025,
+                internal_m2i: 0.001,
+                internal_i2i: 0.001,
+            },
+            banded: AdaptiveBandedParams { min_average_log_emission: -6.0, max_gap_threshold: 5, bandwidth: 100 },
+        }
+    })
+}
+
+/// Root of the DNAscent tree (holds pore_models/ and dnn_models/), with a trailing slash like the
+/// C++ build's executablePath. Found by walking up from the executable.
+pub fn exe_path() -> &'static str {
+    static P: OnceLock<String> = OnceLock::new();
+    P.get_or_init(|| {
+        let mut dir: Option<PathBuf> = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
+        while let Some(d) = dir {
+            if d.join("pore_models").is_dir() && d.join("dnn_models").is_dir() {
+                return format!("{}/", d.display());
+            }
+            dir = d.parent().map(|p| p.to_path_buf());
+        }
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../").to_string()
+    })
+}
+
+pub fn git_commit() -> &'static str {
+    option_env!("DNASCENT_COMMIT").unwrap_or("e830fe7ba75392dfc0f4f7d4cd89f8509fec86df")
+}
+
+#[inline]
+pub fn base_index(b: u8) -> u32 {
+    // std::map operator[] inserts 0 for any other character
+    match b {
+        b'T' => 1,
+        b'G' => 2,
+        b'C' => 3,
+        _ => 0,
+    }
+}
+
+#[inline]
+pub fn kmer2index(kmer: &[u8], k: usize) -> usize {
+    let mut r = 0u32;
+    for &b in &kmer[..k] {
+        r = r.wrapping_mul(4).wrapping_add(base_index(b));
+    }
+    r as usize
+}
+
+/// Ranks of every k-mer of `seq`, computed incrementally.
+pub fn kmer_ranks(seq: &[u8], k: usize) -> Vec<u32> {
+    if seq.len() < k {
+        return Vec::new();
+    }
+    let mask: u32 = if 2 * k >= 32 { u32::MAX } else { (1u32 << (2 * k)) - 1 };
+    let mut out = Vec::with_capacity(seq.len() - k + 1);
+    let mut r = 0u32;
+    for (i, &b) in seq.iter().enumerate() {
+        r = ((r << 2) | base_index(b)) & mask;
+        if i + 1 >= k {
+            out.push(r);
+        }
+    }
+    out
+}
+
+fn io_error(path: &str) -> ! {
+    fail(format!("terminate called after throwing an instance of 'IOerror'\n  what():  Could not open file: {path}"))
+}
+
+fn read_model_lines(filename: &str) -> Vec<String> {
+    let path = format!("{}/pore_models/{}", exe_path(), filename);
+    let f = std::fs::File::open(&path).unwrap_or_else(|_| io_error(&path));
+    BufReader::new(f).lines().map(|l| l.unwrap()).collect()
+}
+
+fn index_model(entries: Vec<(String, (f64, f64))>, k: usize) -> PoreModel {
+    let mut model = vec![(0.0, 0.0); 4usize.pow(k as u32)];
+    let mut map: std::collections::BTreeMap<String, (f64, f64)> = std::collections::BTreeMap::new();
+    for (key, v) in entries {
+        map.insert(key, v);
+    }
+    for (key, v) in map {
+        model[kmer2index(&pad_kmer(&key, k), k)] = v;
+    }
+    model
+}
+
+fn pad_kmer(key: &str, k: usize) -> Vec<u8> {
+    // C++ substr past the end yields an empty string, which maps to A
+    let mut b = key.as_bytes().to_vec();
+    b.resize(k.max(b.len()), b'A');
+    b
+}
+
+pub fn import_pore_model_static_stdv(filename: &str, k: usize) -> PoreModel {
+    let mut entries = Vec::new();
+    for line in read_model_lines(filename) {
+        if line.starts_with('#') {
+            continue;
+        }
+        let (key, rest) = match line.find('\t') {
+            Some(i) => (&line[..i], &line[i + 1..]),
+            None => (line.as_str(), &line[..0]),
+        };
+        entries.push((key.to_string(), (atof(rest), 0.14)));
+    }
+    index_model(entries, k)
+}
+
+pub fn import_pore_model_fit_stdv(filename: &str, k: usize) -> PoreModel {
+    let mut entries = Vec::new();
+    for line in read_model_lines(filename) {
+        if line.starts_with('#') {
+            continue;
+        }
+        let mut it = line.splitn(3, '\t');
+        let key = it.next().unwrap_or("");
+        let mean = it.next().unwrap_or("");
+        let std = it.next().unwrap_or("");
+        entries.push((key.to_string(), (atof(mean), atof(std))));
+    }
+    index_model(entries, k)
+}
+
+/// FASTA import with pfasta semantics: name is the header up to whitespace, sequence uppercased.
+pub fn import_reference_pfasta(path: &str) -> HashMap<String, String> {
+    print!("Importing reference... ");
+    let _ = std::io::stdout().flush();
+    let mut data = Vec::new();
+    let res = if path == "-" {
+        std::io::stdin().read_to_end(&mut data)
+    } else {
+        std::fs::File::open(path).and_then(|mut f| f.read_to_end(&mut data))
+    };
+    if let Err(e) = res {
+        fail(format!("DNAscent: {path}: {e}"));
+    }
+    let mut reference = HashMap::new();
+    let mut name: Option<String> = None;
+    let mut seq: Vec<u8> = Vec::new();
+    for line in data.split(|&c| c == b'\n') {
+        if line.first() == Some(&b'>') {
+            if let Some(n) = name.take() {
+                reference.insert(n, String::from_utf8(std::mem::take(&mut seq)).unwrap());
+            }
+            let h = &line[1..];
+            let end = h.iter().position(|c| c.is_ascii_whitespace()).unwrap_or(h.len());
+            name = Some(String::from_utf8_lossy(&h[..end]).into_owned());
+        } else if name.is_some() {
+            seq.extend(line.iter().filter(|c| !c.is_ascii_whitespace()).map(|c| c.to_ascii_uppercase()));
+        } else if line.iter().any(|c| !c.is_ascii_whitespace()) {
+            fail(format!("DNAscent: {path}: Expected '>' at the start of the first record"));
+        }
+    }
+    if let Some(n) = name {
+        reference.insert(n, String::from_utf8(seq).unwrap());
+    }
+    println!("ok.");
+    reference
+}
+
+/// Line-based FASTA import (import_reference in the C++), used by trainGMM.
+pub fn import_reference(path: &str) -> HashMap<String, String> {
+    let f = std::fs::File::open(path).unwrap_or_else(|_| io_error(path));
+    let mut reference: HashMap<String, String> = HashMap::new();
+    let mut current = String::new();
+    let mut n = 0;
+    for line in BufReader::new(f).lines() {
+        let line = line.unwrap();
+        if line.starts_with('>') {
+            current = line[1..].split(' ').next().unwrap().to_string();
+            reference.insert(current.clone(), String::new());
+            n += 1;
+        } else {
+            let up = line.to_ascii_uppercase();
+            for c in up.chars() {
+                if c == '\r' {
+                    continue;
+                }
+                if !"ATGCNURYKMSWBDHV".contains(c) {
+                    exit_failure_stdout(format!("Exiting with error.  Illegal character in reference file: {c}"));
+                }
+            }
+            reference.entry(current.clone()).or_default().push_str(&up);
+        }
+    }
+    if n == 0 {
+        exit_failure_stdout("Exiting with error.  No fasta header (>) found in reference file.");
+    }
+    reference
+}
+
+#[derive(Clone)]
+pub struct IndexEntry {
+    pub batch_index: usize,
+    pub row_index: usize,
+    pub filepath: String,
+}
+
+pub fn parse_index(path: &str) -> HashMap<String, IndexEntry> {
+    print!("Loading DNAscent index... ");
+    let _ = std::io::stdout().flush();
+    let f = std::fs::File::open(path).unwrap_or_else(|_| io_error(path));
+    let mut out = HashMap::new();
+    for line in BufReader::new(f).lines() {
+        let line = line.unwrap();
+        let mut it = line.splitn(4, '\t');
+        let id = it.next().unwrap_or("").to_string();
+        let b = it.next().unwrap_or("");
+        let r = it.next().unwrap_or("");
+        let p = it.next().unwrap_or("").to_string();
+        // stoul("-1") wraps to ULONG_MAX
+        let parse = |s: &str| -> usize { crate::common::stoi(s) as usize };
+        out.insert(id, IndexEntry { batch_index: parse(b), row_index: parse(r), filepath: p });
+    }
+    println!("ok.");
+    out
+}
+
+pub fn io_fail(path: &str) -> ! {
+    io_error(path)
+}

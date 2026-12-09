@@ -1,0 +1,9 @@
+{
+  "question": "Do C++ and Rust forkSense agree on modBAM input that contains forks?",
+  "input": "testdata/work/synth/synth.bam from scripts/synth_modbam.py (synth.detect, 400 reads; CIGAR with 5D/3I blocks; MM in read orientation) via scripts/sam2bam.c",
+  "runner": "scripts/node_fs_modbam.sh 901 (Slurm allocation 901, gpu-node5, srun -n 1 -c 1, -t 1, --order EdU,BrdU, all --mark* flags and --makeSignatures)",
+  "compared": "all 9 output files with #SystemStartTime and #Software removed; stderr without TensorFlow loader lines; stdout without progress-bar lines",
+  "result": "all byte-identical: out.forkSense 7273916 lines, leftForks 455, rightForks 457, origins 431, terminations 219, BrdU 788, EdU 482, both stressSignatures beds",
+  "time_ms": {"cpp_t1": 129241, "rust_t1": 6281},
+  "earlier_run": "a first synth.bam with MM counted along SEQ for rev reads made coordinates locally unsorted; that run (brute-force neighbour path) was also byte-identical: cpp 129454 ms, rust 38030 ms"
+}

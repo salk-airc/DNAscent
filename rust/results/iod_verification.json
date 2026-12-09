@@ -1,0 +1,77 @@
+{
+ "subcommand": "meIODy",
+ "rust_file": "rust-iod/src/iod.rs",
+ "rust_binary_md5": "ceab2b53dca6b1e6827a3c01bf56bff3",
+ "compare_script": "rust-iod/scripts/compare_iod.py",
+ "ignored_in_iod_compare": ["#SystemStartTime (wall clock)", "#Software (C++ bundle prints ./, Rust prints the absolute bundle dir via data_io::exe_path)"],
+ "ignored_in_stderr_compare": ["C++ bundle loader 'Relink' line and TensorFlow dso_loader lines"],
+ "notes": [
+  "Full test input (synth/cpp_beds with real origin/termination beds): every fork read has an origin or termination call, so Mean fork speed = 0.000, fork velocity 0, and every one of the 10001 model positions must fire as its own origin. The C++ keeps 100 copies of ~10^4 IODs per simulation in one vector<int> (~200 GB per objective) and was OOM-killed in Slurm step 901.24 (coordinator's -t 16 run). Rust keeps an IOD histogram and finishes.",
+  "C++ appends OpenMP results in completion order (schedule(dynamic) + critical), so at -t > 1 its Sim*Distances order, the 50000-value subsample (subGen(42) picks indices), all energy distances and the landscape vary from run to run. Rust always uses simulation order, which is the C++ -t 1 order; Rust output is identical at any thread count.",
+  "nz input = same left/right fork beds with header-only origin/termination beds, so fork speed is non-zero (0.709 kb/min) and the model is non-degenerate.",
+  "Local references: cppref/iodref* = src/iod.cpp compiled with g++ 9.4 -O2 -fopenmp -std=c++14 in the rsbuild container (glibc 2.31, same toolchain as the Ubuntu 20.04 bundle); iod_n.cpp replaces nSims=50000 with -DNSIMS=N. Rust test builds set IOD_NSIMS=N at compile time (option_env!, default 50000). Runs inside rsbuild.",
+  "Uncaught exceptions: Rust prints the same terminate/what() text but exits 1 (common::throw); C++ aborts with 134."
+ ],
+ "cases": [
+  {
+   "name": "nz full size (nSims 50000), C++ -t 1 vs Rust -t 16, gpu-node5 via srun --jobid=901 --overlap -n 1",
+   "cpp_cmd": "cd ~/dnascent-port/cppbundle && ./run.sh meIODy -l ../synth/cpp_beds/leftForks_DNAscent_forkSense.bed -r ../synth/cpp_beds/rightForks_DNAscent_forkSense.bed --origin ../iod/origins_empty.bed --termination ../iod/terminations_empty.bed -d ../synth/synth.detect --tPulse1 5 --tPulse2 10 -o ../iod/cpp_nz_t1.IOD -t 1",
+   "rs_cmd": "cd ~/dnascent-port/cppbundle && lib/ld-linux-x86-64.so.2 --library-path lib rs/DNAscent_iod meIODy <same args> -o ../iod/rs_nz_t16.IOD -t 16",
+   "iod_byte_identical": true,
+   "stdout_identical": true,
+   "stderr_identical": true,
+   "lines": {"SimBehindDistances": 858127, "SimAheadDistances": 858127, "Landscape": 36},
+   "cpp_ms": 2406858, "cpp_threads": 1,
+   "rs_ms": 102716, "rs_threads": 16
+  },
+  {
+   "name": "nz full size, C++ -t 16 vs Rust -t 16 (C++ order is thread-dependent)",
+   "cpp_cmd": "same as above with -t 16 -o ../iod/cpp_nz_t16.IOD",
+   "iod_byte_identical": false,
+   "data_sections_identical": true,
+   "sim_sections_same_multiset": true,
+   "sim_sections_in_order_n_diff": {"SimBehindDistances": 836829, "SimAheadDistances": 836499},
+   "landscape_max_abs_diff": 0.0097,
+   "header_n_diff": 2,
+   "stdout_identical": true,
+   "stderr_identical": false,
+   "explanation": "subsample of the collected sim distances depends on collection order; C++ -t 16 is not reproducible run to run",
+   "cpp_ms": 341691, "cpp_threads": 16,
+   "rs_ms": 102716, "rs_threads": 16,
+   "rs_ms_before_pulse_chase_speedup": 372102
+  },
+  {
+   "name": "full test input (degenerate, speed 0), Rust -t 16",
+   "rs_cmd": "lib/ld-linux-x86-64.so.2 --library-path lib rs/DNAscent_iod meIODy -l ../synth/cpp_beds/leftForks_DNAscent_forkSense.bed -r ../synth/cpp_beds/rightForks_DNAscent_forkSense.bed --origin ../synth/cpp_beds/origins_DNAscent_forkSense.bed --termination ../synth/cpp_beds/terminations_DNAscent_forkSense.bed -d ../synth/synth.detect --tPulse1 5 --tPulse2 10 -o ../iod/rs_full_t16.IOD -t 16",
+   "rs_ms": 642022, "rs_threads": 16,
+   "cpp_result": "OOM-killed (coordinator run, srun -c 16 -t 16, 192 GB allocation); no full-size C++ reference exists",
+   "checked_instead": "nSims=20 build of the same input, below"
+  },
+  {
+   "name": "full test input, nSims=20, local rsbuild",
+   "cpp_cmd": "cppref/iodref_n20 meIODy -l synth/cpp_beds/leftForks... -r synth/cpp_beds/rightForks... --origin synth/cpp_beds/origins... --termination synth/cpp_beds/terminations... -d synth/synth_hdr.detect --tPulse1 5 --tPulse2 10 -o runs/cpp_full20.IOD -t 1",
+   "rs_cmd": "target_n20/.../DNAscent meIODy <same> -o runs/rs2_full20.IOD -t 4",
+   "iod_byte_identical": true, "stdout_identical": true, "stderr_identical": true,
+   "cpp_ms_emulated_x86": 49085, "rs_ms_emulated_x86": 341
+  },
+  {
+   "name": "nz, nSims=500, local rsbuild, Rust -t 1 and -t 4",
+   "cpp_cmd": "cppref/iodref_n500 meIODy <nz args> -d synth/synth_hdr.detect -o runs/cpp_nz500.IOD -t 1",
+   "iod_byte_identical": true, "stdout_identical": true, "stderr_identical": true,
+   "cpp_ms_emulated_x86": 14188, "cpp_threads": 1,
+   "rs_ms_emulated_x86": {"t1": 9610, "t4": 2608}
+  },
+  {
+   "name": "modBAM read lengths (-d rust/testdata/remora/mod_mappings.bam), nSims=500, local rsbuild",
+   "cpp_cmd": "cppref/iodref_n500_bam (iod_n.cpp + real getRefEnd + hts-sys libhts.a) meIODy <nz args> -d bam/mod_mappings.bam -o runs/cpp_bam500.IOD -t 1",
+   "iod_byte_identical": true, "stdout_identical": true, "stderr_identical": true,
+   "cpp_ms_emulated_x86": 7151, "rs_ms_emulated_x86": 1588, "rs_threads": 4
+  },
+  {
+   "name": "CLI errors and help (13 cases: no args, -h, --help, trailing flag, bad bed/detect extension, invalid option, missing required, missing bed file, bad --tPulse1, -h after flags)",
+   "script": "rust-iod/scratch/runs/cli.sh",
+   "stdout_stderr_identical": "all 13",
+   "exit_codes_identical": "9 of 13; the 4 uncaught-exception cases exit 134 (C++ abort) vs 1 (Rust common::throw)"
+  }
+ ]
+}

@@ -1,0 +1,310 @@
+{
+ "subcommand": "trainGMM",
+ "machine": "gpu-node5 via Slurm allocation 901 (srun --jobid=901 --overlap -n 1 -c 16), run from ~/dnascent-port/cppbundle",
+ "script": "rust-traingmm/scripts/node_traingmm_tc.sh",
+ "input": {
+  "path": "~/dnascent-port/rsout/cpp_mod_t1.align",
+  "sha256": "b53baba46c04493d443d027990c8f6cf8532583b07f82bdcaa95530fe7034b2e",
+  "reads": 13
+ },
+ "cases": [
+  {
+   "case": "default",
+   "threads": 1,
+   "cpp_command": "./run.sh trainGMM -d ../rsout/cpp_mod_t1.align -o ../traingmm/cpp_default_t1.gmm -t 1",
+   "rust_command": "lib/ld-linux-x86-64.so.2 --library-path lib rs/DNAscent_traingmm trainGMM -d ../rsout/cpp_mod_t1.align -o ../traingmm/rs_default_t1.gmm -t 1",
+   "output_identical": true,
+   "output_comparison": "cmp",
+   "stdout_identical": true,
+   "stdout_comparison": "cmp after replacing the ETA field",
+   "exit_codes": [
+    0,
+    0
+   ],
+   "cpp_ms": 10454,
+   "rust_ms": 722
+  },
+  {
+   "case": "small",
+   "threads": 1,
+   "cpp_command": "./run.sh trainGMM -d ../rsout/cpp_mod_t1.align -m 20 -e 500 -o ../traingmm/cpp_small_t1.gmm -t 1",
+   "rust_command": "lib/ld-linux-x86-64.so.2 --library-path lib rs/DNAscent_traingmm trainGMM -d ../rsout/cpp_mod_t1.align -m 20 -e 500 -o ../traingmm/rs_small_t1.gmm -t 1",
+   "output_identical": true,
+   "output_comparison": "cmp",
+   "stdout_identical": true,
+   "stdout_comparison": "cmp after replacing the ETA field",
+   "exit_codes": [
+    0,
+    0
+   ],
+   "cpp_ms": 4650,
+   "rust_ms": 990
+  },
+  {
+   "case": "pi03",
+   "threads": 1,
+   "cpp_command": "./run.sh trainGMM -d ../rsout/cpp_mod_t1.align -pi 0.3 -o ../traingmm/cpp_pi03_t1.gmm -t 1",
+   "rust_command": "lib/ld-linux-x86-64.so.2 --library-path lib rs/DNAscent_traingmm trainGMM -d ../rsout/cpp_mod_t1.align -pi 0.3 -o ../traingmm/rs_pi03_t1.gmm -t 1",
+   "output_identical": true,
+   "output_comparison": "cmp",
+   "stdout_identical": true,
+   "stdout_comparison": "cmp after replacing the ETA field",
+   "exit_codes": [
+    0,
+    0
+   ],
+   "cpp_ms": 9295,
+   "rust_ms": 1081
+  },
+  {
+   "case": "small_pi07",
+   "threads": 1,
+   "cpp_command": "./run.sh trainGMM -d ../rsout/cpp_mod_t1.align -m 50 -e 1000 -pi 0.7 -o ../traingmm/cpp_small_pi07_t1.gmm -t 1",
+   "rust_command": "lib/ld-linux-x86-64.so.2 --library-path lib rs/DNAscent_traingmm trainGMM -d ../rsout/cpp_mod_t1.align -m 50 -e 1000 -pi 0.7 -o ../traingmm/rs_small_pi07_t1.gmm -t 1",
+   "output_identical": true,
+   "output_comparison": "cmp",
+   "stdout_identical": true,
+   "stdout_comparison": "cmp after replacing the ETA field",
+   "exit_codes": [
+    0,
+    0
+   ],
+   "cpp_ms": 4809,
+   "rust_ms": 1001
+  },
+  {
+   "case": "cap3",
+   "threads": 1,
+   "cpp_command": "./run.sh trainGMM -d ../rsout/cpp_mod_t1.align -m 3 -e 300 -o ../traingmm/cpp_cap3_t1.gmm -t 1",
+   "rust_command": "lib/ld-linux-x86-64.so.2 --library-path lib rs/DNAscent_traingmm trainGMM -d ../rsout/cpp_mod_t1.align -m 3 -e 300 -o ../traingmm/rs_cap3_t1.gmm -t 1",
+   "output_identical": true,
+   "output_comparison": "cmp",
+   "stdout_identical": true,
+   "stdout_comparison": "cmp after replacing the ETA field",
+   "exit_codes": [
+    0,
+    0
+   ],
+   "cpp_ms": 2265,
+   "rust_ms": 758
+  },
+  {
+   "case": "cap0",
+   "threads": 1,
+   "cpp_command": "./run.sh trainGMM -d ../rsout/cpp_mod_t1.align -m 0 -e 250 -pi 0.9 -o ../traingmm/cpp_cap0_t1.gmm -t 1",
+   "rust_command": "lib/ld-linux-x86-64.so.2 --library-path lib rs/DNAscent_traingmm trainGMM -d ../rsout/cpp_mod_t1.align -m 0 -e 250 -pi 0.9 -o ../traingmm/rs_cap0_t1.gmm -t 1",
+   "output_identical": true,
+   "output_comparison": "cmp",
+   "stdout_identical": true,
+   "stdout_comparison": "cmp after replacing the ETA field",
+   "exit_codes": [
+    0,
+    0
+   ],
+   "cpp_ms": 1627,
+   "rust_ms": 685
+  },
+  {
+   "case": "default",
+   "threads": 16,
+   "cpp_command": "./run.sh trainGMM -d ../rsout/cpp_mod_t1.align -o ../traingmm/cpp_default_t16.gmm -t 16",
+   "rust_command": "lib/ld-linux-x86-64.so.2 --library-path lib rs/DNAscent_traingmm trainGMM -d ../rsout/cpp_mod_t1.align -o ../traingmm/rs_default_t16.gmm -t 16",
+   "output_identical": true,
+   "output_comparison": "cmp after sort (OpenMP line order)",
+   "stdout_identical": true,
+   "stdout_comparison": "cmp after replacing the ETA field and dropping progress-bar records",
+   "exit_codes": [
+    0,
+    0
+   ],
+   "cpp_ms": 8278,
+   "rust_ms": 985
+  },
+  {
+   "case": "small",
+   "threads": 16,
+   "cpp_command": "./run.sh trainGMM -d ../rsout/cpp_mod_t1.align -m 20 -e 500 -o ../traingmm/cpp_small_t16.gmm -t 16",
+   "rust_command": "lib/ld-linux-x86-64.so.2 --library-path lib rs/DNAscent_traingmm trainGMM -d ../rsout/cpp_mod_t1.align -m 20 -e 500 -o ../traingmm/rs_small_t16.gmm -t 16",
+   "output_identical": true,
+   "output_comparison": "cmp after sort (OpenMP line order)",
+   "stdout_identical": true,
+   "stdout_comparison": "cmp after replacing the ETA field and dropping progress-bar records",
+   "exit_codes": [
+    0,
+    0
+   ],
+   "cpp_ms": 3217,
+   "rust_ms": 955
+  },
+  {
+   "case": "pi03",
+   "threads": 16,
+   "cpp_command": "./run.sh trainGMM -d ../rsout/cpp_mod_t1.align -pi 0.3 -o ../traingmm/cpp_pi03_t16.gmm -t 16",
+   "rust_command": "lib/ld-linux-x86-64.so.2 --library-path lib rs/DNAscent_traingmm trainGMM -d ../rsout/cpp_mod_t1.align -pi 0.3 -o ../traingmm/rs_pi03_t16.gmm -t 16",
+   "output_identical": true,
+   "output_comparison": "cmp after sort (OpenMP line order)",
+   "stdout_identical": true,
+   "stdout_comparison": "cmp after replacing the ETA field and dropping progress-bar records",
+   "exit_codes": [
+    0,
+    0
+   ],
+   "cpp_ms": 8236,
+   "rust_ms": 977
+  },
+  {
+   "case": "small_pi07",
+   "threads": 16,
+   "cpp_command": "./run.sh trainGMM -d ../rsout/cpp_mod_t1.align -m 50 -e 1000 -pi 0.7 -o ../traingmm/cpp_small_pi07_t16.gmm -t 16",
+   "rust_command": "lib/ld-linux-x86-64.so.2 --library-path lib rs/DNAscent_traingmm trainGMM -d ../rsout/cpp_mod_t1.align -m 50 -e 1000 -pi 0.7 -o ../traingmm/rs_small_pi07_t16.gmm -t 16",
+   "output_identical": true,
+   "output_comparison": "cmp after sort (OpenMP line order)",
+   "stdout_identical": true,
+   "stdout_comparison": "cmp after replacing the ETA field and dropping progress-bar records",
+   "exit_codes": [
+    0,
+    0
+   ],
+   "cpp_ms": 4200,
+   "rust_ms": 934
+  },
+  {
+   "case": "cap3",
+   "threads": 16,
+   "cpp_command": "./run.sh trainGMM -d ../rsout/cpp_mod_t1.align -m 3 -e 300 -o ../traingmm/cpp_cap3_t16.gmm -t 16",
+   "rust_command": "lib/ld-linux-x86-64.so.2 --library-path lib rs/DNAscent_traingmm trainGMM -d ../rsout/cpp_mod_t1.align -m 3 -e 300 -o ../traingmm/rs_cap3_t16.gmm -t 16",
+   "output_identical": true,
+   "output_comparison": "cmp after sort (OpenMP line order)",
+   "stdout_identical": true,
+   "stdout_comparison": "cmp after replacing the ETA field and dropping progress-bar records",
+   "exit_codes": [
+    0,
+    0
+   ],
+   "cpp_ms": 1751,
+   "rust_ms": 388
+  },
+  {
+   "case": "cap0",
+   "threads": 16,
+   "cpp_command": "./run.sh trainGMM -d ../rsout/cpp_mod_t1.align -m 0 -e 250 -pi 0.9 -o ../traingmm/cpp_cap0_t16.gmm -t 16",
+   "rust_command": "lib/ld-linux-x86-64.so.2 --library-path lib rs/DNAscent_traingmm trainGMM -d ../rsout/cpp_mod_t1.align -m 0 -e 250 -pi 0.9 -o ../traingmm/rs_cap0_t16.gmm -t 16",
+   "output_identical": true,
+   "output_comparison": "cmp after sort (OpenMP line order)",
+   "stdout_identical": true,
+   "stdout_comparison": "cmp after replacing the ETA field and dropping progress-bar records",
+   "exit_codes": [
+    0,
+    0
+   ],
+   "cpp_ms": 1615,
+   "rust_ms": 704
+  },
+  {
+   "case": "err_noargs",
+   "cpp_command": "./run.sh trainGMM",
+   "rust_command": "lib/ld-linux-x86-64.so.2 --library-path lib rs/DNAscent_traingmm trainGMM",
+   "stdout_identical": true,
+   "stderr_identical_after_dropping_cpp_tensorflow_loader_lines": true,
+   "exit_codes": [
+    1,
+    1
+   ]
+  },
+  {
+   "case": "err_help",
+   "cpp_command": "./run.sh trainGMM -h",
+   "rust_command": "lib/ld-linux-x86-64.so.2 --library-path lib rs/DNAscent_traingmm trainGMM -h",
+   "stdout_identical": true,
+   "stderr_identical_after_dropping_cpp_tensorflow_loader_lines": true,
+   "exit_codes": [
+    0,
+    0
+   ]
+  },
+  {
+   "case": "err_badopt",
+   "cpp_command": "./run.sh trainGMM -x 1",
+   "rust_command": "lib/ld-linux-x86-64.so.2 --library-path lib rs/DNAscent_traingmm trainGMM -x 1",
+   "stdout_identical": true,
+   "stderr_identical_after_dropping_cpp_tensorflow_loader_lines": true,
+   "exit_codes": [
+    134,
+    1
+   ]
+  },
+  {
+   "case": "err_missingval",
+   "cpp_command": "./run.sh trainGMM -d",
+   "rust_command": "lib/ld-linux-x86-64.so.2 --library-path lib rs/DNAscent_traingmm trainGMM -d",
+   "stdout_identical": true,
+   "stderr_identical_after_dropping_cpp_tensorflow_loader_lines": true,
+   "exit_codes": [
+    134,
+    1
+   ]
+  },
+  {
+   "case": "err_overwrite",
+   "cpp_command": "./run.sh trainGMM -d ../traingmm/same -o ../traingmm/same",
+   "rust_command": "lib/ld-linux-x86-64.so.2 --library-path lib rs/DNAscent_traingmm trainGMM -d ../traingmm/same -o ../traingmm/same",
+   "stdout_identical": true,
+   "stderr_identical_after_dropping_cpp_tensorflow_loader_lines": true,
+   "exit_codes": [
+    134,
+    1
+   ]
+  },
+  {
+   "case": "err_noinput",
+   "cpp_command": "./run.sh trainGMM -d ../traingmm/does_not_exist -o ../traingmm/err_noinput.gmm",
+   "rust_command": "lib/ld-linux-x86-64.so.2 --library-path lib rs/DNAscent_traingmm trainGMM -d ../traingmm/does_not_exist -o ../traingmm/err_noinput.gmm",
+   "stdout_identical": true,
+   "stderr_identical_after_dropping_cpp_tensorflow_loader_lines": true,
+   "exit_codes": [
+    134,
+    1
+   ]
+  },
+  {
+   "case": "err_nooutput",
+   "cpp_command": "./run.sh trainGMM -d ../rsout/cpp_mod_t1.align -o ../traingmm/no_such_dir/x.gmm",
+   "rust_command": "lib/ld-linux-x86-64.so.2 --library-path lib rs/DNAscent_traingmm trainGMM -d ../rsout/cpp_mod_t1.align -o ../traingmm/no_such_dir/x.gmm",
+   "stdout_identical": true,
+   "stderr_identical_after_dropping_cpp_tensorflow_loader_lines": true,
+   "exit_codes": [
+    134,
+    1
+   ]
+  },
+  {
+   "case": "err_badpi",
+   "cpp_command": "./run.sh trainGMM -d ../rsout/cpp_mod_t1.align -o ../traingmm/err_badpi.gmm -pi abc",
+   "rust_command": "lib/ld-linux-x86-64.so.2 --library-path lib rs/DNAscent_traingmm trainGMM -d ../rsout/cpp_mod_t1.align -o ../traingmm/err_badpi.gmm -pi abc",
+   "stdout_identical": true,
+   "stderr_identical_after_dropping_cpp_tensorflow_loader_lines": true,
+   "exit_codes": [
+    134,
+    1
+   ]
+  },
+  {
+   "case": "err_bigm",
+   "cpp_command": "./run.sh trainGMM -d ../rsout/cpp_mod_t1.align -o ../traingmm/err_bigm.gmm -m 99999999999",
+   "rust_command": "lib/ld-linux-x86-64.so.2 --library-path lib rs/DNAscent_traingmm trainGMM -d ../rsout/cpp_mod_t1.align -o ../traingmm/err_bigm.gmm -m 99999999999",
+   "stdout_identical": true,
+   "stderr_identical_after_dropping_cpp_tensorflow_loader_lines": true,
+   "exit_codes": [
+    134,
+    1
+   ]
+  }
+ ],
+ "notes": [
+  "Rust writes lines in k-mer order for every -t; C++ -t 16 order follows OpenMP scheduling, so -t 16 is compared sorted.",
+  "Uncaught C++ exceptions abort (exit 134); the crate's common::throw exits 1. Message text is identical.",
+  "C++ stderr also carries TensorFlow/loader lines from the bundle (Relink..., tensorflow/...); Rust prints none.",
+  "No k-mer hit the NegativeLog (failed) path in these inputs; that path is ported but not exercised.",
+  "Unit tests (cargo test --release train_gmm): the sorted-range DBSCAN equals a literal port of the C++ DBSCAN on random data with ties."
+ ]
+}
