@@ -65,6 +65,9 @@ std::pair< std::shared_ptr<ModelSession>, std::shared_ptr<TF_Graph *> > model_lo
 
 std::pair< std::shared_ptr<ModelSession>, std::shared_ptr<TF_Graph *> > model_load_gpu_twoInputs(const char *saved_model_dir, unsigned char device, unsigned int threads){
 
+	//every read is a tensor of a new length, and cuDNN autotuning re-runs (~10 s, GPU idle) for each new shape
+	setenv("TF_CUDNN_USE_AUTOTUNE", "0", 0);
+
 	std::shared_ptr<ModelSession> ms = std::make_shared<ModelSession>();
 	std::shared_ptr<TF_Graph *> Graph = std::make_shared<TF_Graph *>(TF_NewGraph());
 
@@ -157,6 +160,9 @@ std::shared_ptr<ModelSession> model_load_cpu(const char *saved_model_dir, unsign
 
 
 std::shared_ptr<ModelSession> model_load_gpu(const char *saved_model_dir, unsigned char device, unsigned int threads,const char *input_layer_name){
+
+	//every read is a tensor of a new length, and cuDNN autotuning re-runs (~10 s, GPU idle) for each new shape
+	setenv("TF_CUDNN_USE_AUTOTUNE", "0", 0);
 
 	std::shared_ptr<ModelSession> ms = std::make_shared<ModelSession>();
 	std::shared_ptr<TF_Graph *> Graph = std::make_shared<TF_Graph *>(TF_NewGraph());
