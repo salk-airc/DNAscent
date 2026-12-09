@@ -40,6 +40,12 @@ Stage: final
     pore_models /app/DNAscent/pore_models
     dnn_models /app/DNAscent/dnn_models
 
+%post
+    # Vulkan loader and Mesa drivers for --GPU on AMD and Intel GPUs. NVIDIA GPUs use CUDA from the host driver; the ICD
+    # manifest and libXext let Vulkan reach them too when the host driver's libGLX_nvidia is mounted (apptainer --nv)
+    apt-get update && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers libxext6 && rm -rf /var/lib/apt/lists/*
+    mkdir -p /etc/vulkan/icd.d && echo '{"file_format_version": "1.0.1", "ICD": {"library_path": "libGLX_nvidia.so.0", "api_version": "1.3"}}' > /etc/vulkan/icd.d/nvidia_icd.json
+
 %environment
     export PATH=/app/DNAscent/bin:$PATH
     export HDF5_PLUGIN_PATH=/app/vbz

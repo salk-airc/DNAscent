@@ -18,6 +18,7 @@ mod runargs;
 mod see_breaks;
 mod train_cnn;
 mod train_gmm;
+mod webgpu;
 
 /// Sorted like the C++ std::map of executables.
 const EXECUTABLES: [&str; 12] =
