@@ -29,7 +29,7 @@ The Apptainer build needs no root on systems with fakeroot or user namespaces.
 Apptainer passes AMD and Intel GPUs into the container without extra flags. Docker needs the device and its group: add `--device /dev/dri --group-add "$(getent group render | cut -d: -f3)"` to the `docker run` line in place of `--gpus all`.
 
 ## Running on a Mac
-Containers on macOS cannot reach the GPU, so build DNAscent natively instead. On Apple silicon, `--GPU 0` then runs the model on the Apple GPU through Metal. With [Rust](https://rustup.rs) installed:
+The image is built for both Intel and Apple silicon, so the `docker run` line above works on a Mac without `--gpus all`. Containers on macOS cannot reach the GPU, though, so the model runs on the CPU there. To use the Apple GPU, build DNAscent natively; `--GPU 0` then runs the model through Metal. With [Rust](https://rustup.rs) installed:
 ```shell
 git clone https://github.com/salk-airc/DNAscent.git
 cd DNAscent/rust && cargo build --release
