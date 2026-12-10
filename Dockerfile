@@ -11,22 +11,27 @@
 #   Documentation: https://dnascent.readthedocs.io
 FROM rust:1.99.1-bookworm AS build
 
-# HDF5 1.8.14 linked into the binary, as in the C++ build, so fast5 input needs no system HDF5
+# HDF5 1.8.14 linked into the binary, as in the C++ build, so fast5 input needs no system HDF5.
+# Its config.guess predates aarch64, so configure gets the base image's.
 ARG HDF5_URL=https://support.hdfgroup.org/ftp/HDF5/releases/hdf5-1.8/hdf5-1.8.14/src/hdf5-1.8.14.tar.gz
 ARG HDF5_SHA256=1dbefeeef7f591897c632b2b090db96bb8d35ad035beaa36bc39cb2bc67e0639
 RUN mkdir -p /src/hdf5 && cd /src/hdf5 \
     && curl -fsSL -o hdf5.tar.gz "$HDF5_URL" \
     && echo "$HDF5_SHA256  hdf5.tar.gz" | sha256sum -c - \
     && tar -xzf hdf5.tar.gz --strip-components=1 \
+    && cp /usr/share/misc/config.guess /usr/share/misc/config.sub bin/ \
     && ./configure --prefix=/opt/hdf5 --enable-threadsafe --disable-shared --with-pic \
     && make -j"$(nproc)" && make install
 
-# VBZ compression plugin for compressed fast5 files
-ARG VBZ_URL=https://github.com/nanoporetech/vbz_compression/releases/download/v1.0.1/ont-vbz-hdf-plugin-1.0.1-Linux-x86_64.tar.gz
-ARG VBZ_SHA256=3d55d28cbc15e11c80b338a7ac18d9b84adb22de0c6a2dcc5e7007bdb62a6404
-RUN mkdir -p /opt/vbz && cd /opt/vbz \
-    && curl -fsSL -o vbz.tar.gz "$VBZ_URL" \
-    && echo "$VBZ_SHA256  vbz.tar.gz" | sha256sum -c - \
+# VBZ compression plugin for compressed fast5 files, for the architecture being built (x86_64 or aarch64)
+RUN mkdir -p /opt/vbz && cd /opt/vbz && arch="$(uname -m)" \
+    && case "$arch" in \
+         x86_64) sum=3d55d28cbc15e11c80b338a7ac18d9b84adb22de0c6a2dcc5e7007bdb62a6404 ;; \
+         aarch64) sum=3bffcff6baf0f53d754e3326231db5fd675a16b61e432f6dc6853635c9593968 ;; \
+         *) echo "no VBZ plugin for $arch" >&2; exit 1 ;; \
+       esac \
+    && curl -fsSL -o vbz.tar.gz "https://github.com/nanoporetech/vbz_compression/releases/download/v1.0.1/ont-vbz-hdf-plugin-1.0.1-Linux-$arch.tar.gz" \
+    && echo "$sum  vbz.tar.gz" | sha256sum -c - \
     && tar -xzf vbz.tar.gz --strip-components=1 && rm vbz.tar.gz
 
 # rust-htslib generates its bindings with bindgen, which needs libclang
