@@ -142,7 +142,9 @@ impl Device {
                     layout: Some(&pl),
                     module: &module,
                     entry_point: Some(k),
-                    compilation_options: Default::default(),
+                    // the kernels fill their workgroup arrays before reading them; wgpu's zero fill also crashes or hangs
+                    // Mesa's Venus driver on Apple GPUs (Podman's libkrun VM)
+                    compilation_options: wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: false, ..Default::default() },
                     cache: None,
                 })
             })
