@@ -1,16 +1,27 @@
 # DNAscent
 [![Documentation Status](https://readthedocs.org/projects/dnascent/badge/?version=latest)](https://dnascent.readthedocs.io/en/latest/?badge=latest)
 
-DNAscent is software designed to detect the base analogues BrdU and EdU in single molecules of DNA sequenced on the Oxford Nanopore platform. In an experimental setup where BrdU and EdU are incorporated into nascent DNA by replication forks, this software can be used to answer questions that were traditionally answered by DNA fibre analysis. DNAscent can also be used as a replication stress assay by calling the genomic positions of fork stalls and determining the frequency of DNA breaks at replication forks.
+DNAscent detects the base analogues BrdU and EdU in single DNA molecules sequenced on Oxford Nanopore R10.4.1 flow cells.
 
-DNAscent v4.2.1 supports sequencing data collected on Oxford Nanopore R10.4.1 flow cells. The Oxford Nanopore Flongle, MinION, GridION, and PromethION platforms are all supported.
+When BrdU and EdU are pulsed into cells, replication forks build them into nascent DNA. DNAscent finds those analogue tracks on each read, so you can map replication forks, origins and stalled forks across the genome, which used to take DNA fibre analysis. It also works as a replication stress assay by measuring DNA breaks at replication forks. Data from Flongle, MinION, GridION and PromethION are all supported.
 
-DNAscent is under active development by the [Boemo Group](https://www.boemogroup.org/) based in the [Department of Pathology, University of Cambridge](https://www.path.cam.ac.uk/).
+This repository is the Salk AIRC fork of [MBoemo/DNAscent](https://github.com/MBoemo/DNAscent). It ships a Rust implementation of DNAscent 4.2.1 in a container image. It gives the same calls as the C++ release (within 1e-5) and runs on NVIDIA, AMD, Intel and Apple GPUs. In our tests on an NVIDIA A40, `detect` ran about 4.5 times faster than the C++ release on the same GPU.
 
-## Running DNAscent
-DNAscent runs from a container image, so there is nothing to compile. The image holds the Rust implementation of DNAscent in `rust/`, which makes the same calls as DNAscent 4.2.1, and runs on x86_64 and ARM machines, including Apple silicon Macs.
+## How it works
+Start from your POD5 files and a bam file that Dorado aligned to your reference genome. Then run:
 
-Put the pod5 folder, `alignment.bam` and `reference.fasta` in one folder and run every command from it, since the container only sees that folder. Build the index once with `index`, then run `detect`.
+| Step | What it does |
+|---|---|
+| `index` | Maps each read ID to its POD5 file. Takes seconds. |
+| `detect` | Gives the probability of BrdU and EdU at every thymidine on every read, and writes a modbam file. Use a GPU for this step. |
+| `forkSense` | Finds analogue tracks, replication forks, origins and termination sites, and writes bed files you can load into IGV. |
+| `seeBreaks` | Tests whether DNA breaks more often than expected at replication forks. |
+| `meIODy` | Estimates the typical distance between fired replication origins. |
+
+The [documentation](https://dnascent.readthedocs.io) describes every option and walks through a [full workflow](https://dnascent.readthedocs.io/en/latest/workflows.html).
+
+## Quick start
+You don't need to compile anything: DNAscent runs from the container image `ghcr.io/salk-airc/dnascent`. Put the POD5 folder, `alignment.bam` and `reference.fasta` in one folder and run every command from that folder, since the container only sees the folder you run it from.
 
 ### On a cluster with Apptainer (NVIDIA, AMD or Intel GPU)
 Download the image once:
@@ -60,33 +71,28 @@ podman run --rm --device /dev/dri -v "$PWD":/data ghcr.io/salk-airc/dnascent:lat
 Docker Desktop and OrbStack cannot pass the GPU into a container. With them, use the Docker lines above without `--gpus all` and `--GPU 0`, and the model runs on the CPU.
 
 ### What to expect
-With a GPU, `detect` prints `Running the model on` followed by the GPU's name. If it cannot reach the GPU, it prints a warning and runs on the CPU, with the same results, only slower. `-t N` sets the number of CPU threads.
+With a GPU, `detect` prints `Running the model on` followed by the GPU's name. If it can't reach the GPU, it prints a warning and runs on the CPU instead. The results are the same, only slower. `-t N` sets the number of CPU threads; on a GPU node, give `detect` as many as the node has.
 
 NVIDIA GPUs from the Maxwell generation onward run through CUDA, and the host needs only the NVIDIA driver. Other GPUs run through Vulkan. To force one path, set `DNASCENT_GPU_BACKEND=cuda` or `DNASCENT_GPU_BACKEND=wgpu`.
 
-### Building the image
-To build the image from this checkout, run one of these from the top of the repository:
+### Next steps
+Run `forkSense` on the output of `detect`, here for a BrdU pulse followed by an EdU pulse:
+```shell
+apptainer run DNAscent.sif forkSense -d detect.bam -o output.forkSense -t 4 --markAnalogues --markForks --order BrdU,EdU
+```
+With Docker or Podman, use the same arguments after the image name, as in the `index` line. See the documentation for [forkSense](https://dnascent.readthedocs.io/en/latest/forkSense.html) and [seeBreaks](https://dnascent.readthedocs.io/en/latest/seeBreaks.html).
+
+## Building from source
+To build the container image from this checkout, run one of these from the top of the repository:
 ```shell
 docker build -t dnascent .
 apptainer build DNAscent.sif DNAscent.def
 ```
-The Apptainer build needs no root on systems with fakeroot or user namespaces. On a Mac, `cd rust && cargo build --release` builds a native binary that runs the model through Metal; keep it inside the checkout, since DNAscent finds its models in the folders above the binary.
+The Apptainer build needs no root on systems with fakeroot or user namespaces.
 
-## Building from Source
-Clone the DNAscent repository with the recursive flag so that the dependencies are cloned as well.
-```shell
-git clone --recursive https://github.com/MBoemo/DNAscent.git
-```
-The DNAscent directory will appear in your current directory.  Switch to the latest tagged version and compile the software by running:
-```shell
-cd DNAscent
-git checkout 4.2.1
-make
-```
-This will put the DNAscent executable into the DNAscent/bin directory.  A typical compile time for DNAscent and its dependencies is 5 minutes.
+To build the binary itself, install [Rust](https://rustup.rs) and run `cargo build --release` in `rust/`. Keep the binary inside the checkout, because DNAscent finds its models in the folders above it. On Linux the build also needs libclang; the `Dockerfile` shows every step. On a Mac, the native binary runs the model on the Apple GPU through Metal.
 
-## Documentation
-Please see the [documentation](https://dnascent.readthedocs.io) for detailed usage instructions, descriptions of DNAscent's subprograms, and an example workflow.
+The original C++ code is in `src/` and builds with `make`; the [installation guide](https://dnascent.readthedocs.io/en/latest/installation.html) covers it.
 
 ## Citation
 If you use DNAscent for your research, please cite the publication appropriate for the version you used:
@@ -95,9 +101,11 @@ If you use DNAscent for your research, please cite the publication appropriate f
 - **v2:** Boemo, MA. DNAscent v2: Detecting replication forks in nanopore sequencing data with deep learning. *BMC Genomics* 2021. [[Journal Link](https://doi.org/10.1186/s12864-021-07736-6)]
 - **v1:** Muller CA, Boemo MA, Spingardi P, Kessler BM, Kriaucionis S, Simpson JT, Nieduszynski CA. Capturing the dynamics of genome replication on individual ultra-long nanopore sequence reads. *Nature Methods* 2019. [[Journal Link](https://www.nature.com/articles/s41592-019-0394-y)]
 
-## Questions and Bugs
-Should any bugs arise or if you have basic usage questions, please raise a [GitHub issue](https://github.com/MBoemo/DNAscent/issues). For more detailed discussions or collaborations, please Email Michael Boemo at mb915@cam.ac.uk.
+## Questions and bugs
+Report bugs in the Rust implementation or the container image as [salk-airc/DNAscent issues](https://github.com/salk-airc/DNAscent/issues). For questions about the method, or for collaborations, contact Michael Boemo, whose [group](https://www.boemogroup.org/) at the Department of Pathology, University of Cambridge develops DNAscent: mb915@cam.ac.uk.
 
-## Legacy Flow Cells
-Users wishing to analyse data acquired on legacy R9.4.1 flow cells should roll back to DNAscent v3.1.2 as v4.0.1 and above are not back-compatible with R9.4.1 flow cells. As R9.4.1 flow cells have been deprecated by Oxford Nanopore,
-previous versions of DNAscent designed for R9.4.1 flow cells (v3.1.2 and below) are no longer under active development.
+## Legacy flow cells
+DNAscent 4 does not support the deprecated R9.4.1 flow cells. For R9.4.1 data, use DNAscent v3.1.2, which is no longer developed.
+
+## License
+DNAscent is released under the [GNU General Public License v3.0](LICENSE).
