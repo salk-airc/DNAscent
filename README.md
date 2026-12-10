@@ -7,47 +7,70 @@ DNAscent v4.2.1 supports sequencing data collected on Oxford Nanopore R10.4.1 fl
 
 DNAscent is under active development by the [Boemo Group](https://www.boemogroup.org/) based in the [Department of Pathology, University of Cambridge](https://www.path.cam.ac.uk/).
 
-## Container Image
-The container image runs the Rust implementation of DNAscent in `rust/`, which makes the same calls as DNAscent 4.2.1. `--GPU` works with NVIDIA, AMD and Intel GPUs. NVIDIA GPUs from the Maxwell generation onward run through CUDA, and the host needs only the NVIDIA driver because the image has no CUDA libraries. Other GPUs run through Vulkan with the Mesa drivers in the image. To force one path, set `DNASCENT_GPU_BACKEND=cuda` or `DNASCENT_GPU_BACKEND=wgpu`.
+## Running DNAscent
+DNAscent runs from a container image, so there is nothing to compile. The image holds the Rust implementation of DNAscent in `rust/`, which makes the same calls as DNAscent 4.2.1, and runs on x86_64 and ARM machines, including Apple silicon Macs.
 
-On a cluster with Apptainer:
+Put the pod5 folder, `alignment.bam` and `reference.fasta` in one folder and run every command from it, since the container only sees that folder. Build the index once with `index`, then run `detect`.
+
+### On a cluster with Apptainer (NVIDIA, AMD or Intel GPU)
+Download the image once:
 ```shell
 apptainer pull DNAscent.sif docker://ghcr.io/salk-airc/dnascent:latest
+```
+Build the index:
+```shell
+apptainer run DNAscent.sif index -f pod5/ -o index.dnascent
+```
+Run detection on the GPU:
+```shell
 apptainer run --nv DNAscent.sif detect -b alignment.bam -r reference.fasta -i index.dnascent -o detect.bam --GPU 0
 ```
-With Docker (`--gpus` needs the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)), the current directory is mounted at `/data`, so use paths relative to it:
+On a Slurm cluster, run the `detect` line inside a job that requests a GPU.
+
+### On Linux with Docker
+For an NVIDIA GPU, install the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) first. Build the index:
+```shell
+docker run --rm -u "$(id -u):$(id -g)" -v "$PWD":/data ghcr.io/salk-airc/dnascent:latest index -f pod5/ -o index.dnascent
+```
+Run detection on the GPU:
 ```shell
 docker run --rm --gpus all -u "$(id -u):$(id -g)" -v "$PWD":/data ghcr.io/salk-airc/dnascent:latest detect -b alignment.bam -r reference.fasta -i index.dnascent -o detect.bam --GPU 0
 ```
+For an AMD or Intel GPU, replace `--gpus all` with `--device /dev/dri --group-add "$(getent group render | cut -d: -f3)"`.
+
+### On a Mac
+Podman can give the container the Apple GPU (Apple silicon, macOS 14 or later). Set it up once:
+```shell
+brew install podman
+brew tap slp/krunkit && brew install krunkit
+CONTAINERS_MACHINE_PROVIDER=libkrun podman machine init --cpus 8 --memory 16384
+```
+Start Podman's VM after setup and after each restart of the Mac:
+```shell
+podman machine start
+```
+Build the index:
+```shell
+podman run --rm -v "$PWD":/data ghcr.io/salk-airc/dnascent:latest index -f pod5/ -o index.dnascent
+```
+Run detection on the GPU:
+```shell
+podman run --rm --device /dev/dri -v "$PWD":/data ghcr.io/salk-airc/dnascent:latest detect -b alignment.bam -r reference.fasta -i index.dnascent -o detect.bam --GPU 0
+```
+Docker Desktop and OrbStack cannot pass the GPU into a container. With them, use the Docker lines above without `--gpus all` and `--GPU 0`, and the model runs on the CPU.
+
+### What to expect
+With a GPU, `detect` prints `Running the model on` followed by the GPU's name. If it cannot reach the GPU, it prints a warning and runs on the CPU, with the same results, only slower. `-t N` sets the number of CPU threads.
+
+NVIDIA GPUs from the Maxwell generation onward run through CUDA, and the host needs only the NVIDIA driver. Other GPUs run through Vulkan. To force one path, set `DNASCENT_GPU_BACKEND=cuda` or `DNASCENT_GPU_BACKEND=wgpu`.
+
+### Building the image
 To build the image from this checkout, run one of these from the top of the repository:
 ```shell
 docker build -t dnascent .
 apptainer build DNAscent.sif DNAscent.def
 ```
-The Apptainer build needs no root on systems with fakeroot or user namespaces.
-
-Apptainer passes AMD and Intel GPUs into the container without extra flags. Docker needs the device and its group: add `--device /dev/dri --group-add "$(getent group render | cut -d: -f3)"` to the `docker run` line in place of `--gpus all`.
-
-## Running on a Mac
-The image is built for both Intel and Apple silicon. Docker Desktop and OrbStack cannot pass the GPU into a container, so with them the `docker run` line above (without `--gpus all`) runs the model on the CPU.
-
-Podman can reach the Apple GPU through a VM that uses the libkrun provider (macOS 14 or later, Apple silicon). Install [Podman](https://podman.io) and krunkit (`brew tap slp/krunkit && brew install krunkit`), then create the VM once:
-```shell
-CONTAINERS_MACHINE_PROVIDER=libkrun podman machine init --cpus 8 --memory 16384
-podman machine start
-```
-Pass the GPU in with `--device /dev/dri`; `--GPU 0` then runs the model on the Apple GPU through Vulkan:
-```shell
-podman run --rm --device /dev/dri -v "$PWD":/data ghcr.io/salk-airc/dnascent:latest detect -b alignment.bam -r reference.fasta -i index.dnascent -o detect.bam --GPU 0
-```
-
-A native build runs the model through Metal instead, with no VM. With [Rust](https://rustup.rs) installed:
-```shell
-git clone https://github.com/salk-airc/DNAscent.git
-cd DNAscent/rust && cargo build --release
-./target/release/DNAscent detect -b alignment.bam -r reference.fasta -i index.dnascent -o detect.bam --GPU 0
-```
-DNAscent looks for its models in the folders above the binary, so keep the binary inside the checkout.
+The Apptainer build needs no root on systems with fakeroot or user namespaces. On a Mac, `cd rust && cargo build --release` builds a native binary that runs the model through Metal; keep it inside the checkout, since DNAscent finds its models in the folders above the binary.
 
 ## Building from Source
 Clone the DNAscent repository with the recursive flag so that the dependencies are cloned as well.
