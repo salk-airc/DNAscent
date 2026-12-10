@@ -29,7 +29,19 @@ The Apptainer build needs no root on systems with fakeroot or user namespaces.
 Apptainer passes AMD and Intel GPUs into the container without extra flags. Docker needs the device and its group: add `--device /dev/dri --group-add "$(getent group render | cut -d: -f3)"` to the `docker run` line in place of `--gpus all`.
 
 ## Running on a Mac
-The image is built for both Intel and Apple silicon, so the `docker run` line above works on a Mac without `--gpus all`. Containers on macOS cannot reach the GPU, though, so the model runs on the CPU there. To use the Apple GPU, build DNAscent natively; `--GPU 0` then runs the model through Metal. With [Rust](https://rustup.rs) installed:
+The image is built for both Intel and Apple silicon. Docker Desktop and OrbStack cannot pass the GPU into a container, so with them the `docker run` line above (without `--gpus all`) runs the model on the CPU.
+
+Podman can reach the Apple GPU through a VM that uses the libkrun provider (macOS 14 or later, Apple silicon). Install [Podman](https://podman.io) and krunkit (`brew tap slp/krunkit && brew install krunkit`), then create the VM once:
+```shell
+CONTAINERS_MACHINE_PROVIDER=libkrun podman machine init --cpus 8 --memory 16384
+podman machine start
+```
+Pass the GPU in with `--device /dev/dri`; `--GPU 0` then runs the model on the Apple GPU through Vulkan:
+```shell
+podman run --rm --device /dev/dri -v "$PWD":/data ghcr.io/salk-airc/dnascent:latest detect -b alignment.bam -r reference.fasta -i index.dnascent -o detect.bam --GPU 0
+```
+
+A native build runs the model through Metal instead, with no VM. With [Rust](https://rustup.rs) installed:
 ```shell
 git clone https://github.com/salk-airc/DNAscent.git
 cd DNAscent/rust && cargo build --release
