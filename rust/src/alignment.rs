@@ -51,8 +51,180 @@ fn gauss_matches_normal_pdf() {
     }
 }
 
-/// Returns (score, [(position, label)]) in path order.
-pub fn builtin_viterbi(obs: &[f64], seq: &[u8], s: PoreParameters, flip: bool) -> (f64, Vec<(u32, u8)>) {
+/// `ln_greater_than` without branches: true when x > y, or when y is log(0) (NaN) and x is not.
+#[inline(always)]
+fn ln_gt(x: f64, y: f64) -> bool {
+    !(x <= y) & (x == x)
+}
+
+/// Working memory of `builtin_viterbi`, kept between calls so a read's windows do not each allocate it.
+#[derive(Default)]
+pub struct ViterbiScratch {
+    gauss: Vec<Gauss>,
+    /// back[t * 3n + state]: the state before `state` at time t (-1 = start). States are D 0..n, M n..2n, I 2n..3n.
+    back: Vec<i32>,
+    cols: [Vec<f64>; 6],
+    /// The best path of the last call, as (position, label) in path order.
+    pub path: Vec<(u32, u8)>,
+}
+
+/// Returns the score; the path is left in `sc.path`. Every sum and comparison is the one `builtin_viterbi_reference`
+/// makes, in the same order, so score and path are identical to it.
+pub fn builtin_viterbi(obs: &[f64], seq: &[u8], s: PoreParameters, flip: bool, sc: &mut ViterbiScratch) -> f64 {
+    let cfg = config();
+    let h = &cfg.hmm;
+    let ext_d2d = eln(h.external_d2d);
+    let ext_d2m = eln(h.external_d2m);
+    let ext_i2m = eln(h.external_i2m);
+    let ext_m2d = eln(h.external_m2d);
+    let int_m2i = eln(h.internal_m2i);
+    let int_i2i = eln(h.internal_i2i);
+    let int_m2m = eln(1.0 - (1.0 / s.events_per_base));
+    let ext_m2m = eln(1.0 - ext_m2d - int_m2i - int_m2m);
+    let ext_m2m_or_d = ln_sum(ext_m2m, ext_m2d);
+    let ext_or_int_m2m = ln_sum(ext_m2m, int_m2m);
+
+    let k = cfg.kmer_len;
+    let n = seq.len() - k + 1;
+    sc.gauss.clear();
+    sc.gauss.extend((0..n).map(|i| {
+        let idx = if flip {
+            let mut km = seq[i..i + k].to_vec();
+            km.reverse();
+            kmer2index(&km, k)
+        } else {
+            kmer2index(&seq[i..i + k], k)
+        };
+        let (mu, sg) = cfg.pore_model[idx];
+        Gauss::new(mu, sg)
+    }));
+    let gauss = &sc.gauss[..n];
+
+    let nt = obs.len() + 1;
+    let w = 3 * n;
+    let (d_off, m_off, i_off) = (0usize, n, 2 * n);
+    sc.back.clear();
+    sc.back.resize(w * nt, 0);
+    let back = &mut sc.back[..];
+
+    let nan = f64::NAN;
+    for c in &mut sc.cols {
+        c.clear();
+        c.resize(n, nan);
+    }
+    let [i_prev, d_prev, m_prev, i_curr, d_curr, m_curr] = &mut sc.cols;
+    let mut start_prev = 0.0f64;
+
+    d_prev[0] = if start_prev.is_nan() { nan } else { start_prev + ext_m2d };
+    back[d_off] = -1;
+    for i in 1..n {
+        d_prev[i] = d_prev[i - 1] + ext_d2d;
+        back[i + d_off] = (i - 1 + d_off) as i32;
+    }
+
+    for t in 0..obs.len() {
+        let x = (obs[t] - s.shift) / s.scale;
+        let ins = 0.0;
+        {
+            let (ip, mp_, dp) = (&i_prev[..n], &m_prev[..n], &d_prev[..n]);
+            let (ic, mc, dc) = (&mut i_curr[..n], &mut m_curr[..n], &mut d_curr[..n]);
+            let (bd, rest) = back[(t + 1) * w..(t + 2) * w].split_at_mut(n);
+            let (bm, bi) = rest.split_at_mut(n);
+
+            let mp = gauss[0].ln_pdf(x);
+            // I[0]: from I[0], M[0] or the start
+            let (mut v, mut a) = (ip[0] + int_i2i + ins, i_off as i32);
+            let c = mp_[0] + int_m2i + ins;
+            if ln_gt(c, v) {
+                (v, a) = (c, m_off as i32);
+            }
+            let c = start_prev + int_m2i + ins;
+            if ln_gt(c, v) {
+                (v, a) = (c, -1);
+            }
+            ic[0] = v;
+            bi[0] = a;
+            // M[0]: from M[0] or the start
+            let (mut v, mut a) = (mp_[0] + int_m2m + mp, m_off as i32);
+            let c = start_prev + ext_or_int_m2m + mp;
+            if ln_gt(c, v) {
+                (v, a) = (c, -1);
+            }
+            mc[0] = v;
+            bm[0] = a;
+            dc[0] = nan;
+            bd[0] = -1;
+
+            for i in 1..n {
+                // D[i] needs only M[i-1] and D[i-1] of this time step, both already set
+                let (mut v, mut a) = (mc[i - 1] + ext_m2d, (i - 1 + m_off) as i32);
+                let c = dc[i - 1] + ext_d2d;
+                if ln_gt(c, v) {
+                    (v, a) = (c, (i - 1 + d_off) as i32);
+                }
+                dc[i] = v;
+                bd[i] = a;
+
+                let mp = gauss[i].ln_pdf(x);
+                let (mut v, mut a) = (ip[i] + int_i2i + ins, (i + i_off) as i32);
+                let c = mp_[i] + int_m2i + ins;
+                if ln_gt(c, v) {
+                    (v, a) = (c, (i + m_off) as i32);
+                }
+                ic[i] = v;
+                bi[i] = a;
+
+                let (mut v, mut a) = (ip[i - 1] + ext_i2m + mp, (i - 1 + i_off) as i32);
+                let c = mp_[i - 1] + ext_m2m + mp;
+                if ln_gt(c, v) {
+                    (v, a) = (c, (i - 1 + m_off) as i32);
+                }
+                let c = mp_[i] + int_m2m + mp;
+                if ln_gt(c, v) {
+                    (v, a) = (c, (i + m_off) as i32);
+                }
+                let c = dp[i - 1] + ext_d2m + mp;
+                if ln_gt(c, v) {
+                    (v, a) = (c, (i - 1 + d_off) as i32);
+                }
+                mc[i] = v;
+                bm[i] = a;
+            }
+        }
+        std::mem::swap(i_prev, i_curr);
+        std::mem::swap(m_prev, m_curr);
+        std::mem::swap(d_prev, d_curr);
+        start_prev = nan;
+    }
+    // after the swap the latest column lives in *_prev; with no observations the reference reads its untouched (NaN) *_curr
+    let (d_last, m_last, i_last) = if obs.is_empty() { (nan, nan, nan) } else { (d_prev[n - 1], m_prev[n - 1], i_prev[n - 1]) };
+    let (score, a) = ln_arg_max([d_last, m_last + ext_m2m_or_d, i_last + ext_i2m]);
+    let mut old: i64 = match a { 0 => (d_off + n - 1) as i64, 1 => (m_off + n - 1) as i64, _ => (i_off + n - 1) as i64 };
+    let mut tt = obs.len();
+    sc.path.clear();
+    while old != -1 {
+        let o = old as usize;
+        let new = back[tt * w + o] as i64;
+        // M and I come from the time step before, D from the same one; time 0 has no earlier step
+        if o >= m_off && tt > 0 {
+            tt -= 1;
+        }
+        if o < m_off {
+            sc.path.push((o as u32, LABEL_D));
+        } else if o < i_off {
+            sc.path.push(((o - m_off) as u32, LABEL_M));
+        } else {
+            sc.path.push(((o - i_off) as u32, LABEL_I));
+        }
+        old = new;
+    }
+    sc.path.reverse();
+    score
+}
+
+/// The Viterbi as first ported from the C++, kept as the reference the faster `builtin_viterbi` is tested against.
+#[cfg(test)]
+fn builtin_viterbi_reference(obs: &[f64], seq: &[u8], s: PoreParameters, flip: bool) -> (f64, Vec<(u32, u8)>) {
     let cfg = config();
     let h = &cfg.hmm;
     let ext_d2d = eln(h.external_d2d);
@@ -187,6 +359,76 @@ pub fn builtin_viterbi(obs: &[f64], seq: &[u8], s: PoreParameters, flip: bool) -
     (score, path)
 }
 
+#[cfg(test)]
+mod viterbi_tests {
+    use super::*;
+
+    #[test]
+    fn ln_gt_matches_ln_greater_than() {
+        let v = [f64::NAN, f64::NEG_INFINITY, -745.2, -1.0, -0.0, 0.0, 1e-300, 3.5, f64::INFINITY];
+        for &x in &v {
+            for &y in &v {
+                assert_eq!(ln_gt(x, y), ln_greater_than(x, y), "{x} {y}");
+            }
+        }
+    }
+
+    /// Random windows, including observations far from any level (emission underflows to log(0)), no observations,
+    /// and single-state sequences: same score bits and same path.
+    #[test]
+    fn matches_reference() {
+        let cfg = config();
+        let k = cfg.kmer_len;
+        let mut x: u64 = 0x9e3779b97f4a7c15;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut sc = ViterbiScratch::default();
+        let mut cases = 0;
+        for case in 0..3000 {
+            let n_states = match case % 7 {
+                0 => 1,
+                1 => 2,
+                _ => 1 + (rnd() % 70) as usize,
+            };
+            let seq: Vec<u8> = (0..n_states + k - 1).map(|_| b"ACGT"[(rnd() % 4) as usize]).collect();
+            let n_obs = match case % 11 {
+                0 => 0,
+                1 => 1,
+                _ => (rnd() % 160) as usize,
+            };
+            let s = PoreParameters {
+                shift: (rnd() % 400) as f64 / 10.0 - 20.0,
+                scale: 0.5 + (rnd() % 300) as f64 / 100.0,
+                events_per_base: [1.05, 1.3, 1.7, 2.5, 6.0][(rnd() % 5) as usize],
+            };
+            let obs: Vec<f64> = (0..n_obs)
+                .map(|j| {
+                    let level = if n_states > 0 { cfg.pore_model[kmer2index(&seq[(j * n_states / n_obs.max(1)).min(n_states - 1)..], k)].0 } else { 0.0 };
+                    let noise = (rnd() % 2001) as f64 / 1000.0 - 1.0;
+                    let v = match rnd() % 20 {
+                        0 => level + 60.0 * noise, // far outlier
+                        1 => 249.0 * noise.abs(),
+                        _ => level + 0.4 * noise,
+                    };
+                    v * s.scale + s.shift
+                })
+                .collect();
+            for flip in [false, true] {
+                let (want_score, want_path) = builtin_viterbi_reference(&obs, &seq, s, flip);
+                let got_score = builtin_viterbi(&obs, &seq, s, flip, &mut sc);
+                assert_eq!(got_score.to_bits(), want_score.to_bits(), "case {case} flip {flip}");
+                assert_eq!(sc.path, want_path, "case {case} flip {flip}");
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 6000);
+    }
+}
+
 pub fn reference_defined(s: &[u8]) -> bool {
     s.iter().all(|&b| matches!(b, b'A' | b'T' | b'G' | b'C'))
 }
@@ -206,6 +448,7 @@ pub fn eventalign(r: &mut Read, total_window: usize, emit_text: bool) {
     let mut ri: usize = 0;
     let mut means: Vec<f64> = Vec::new();
     let mut evs: Vec<(usize, usize)> = Vec::new();
+    let mut viterbi = ViterbiScratch::default();
     while ri < ref_len - k + 1 {
         let ins_rate = running_ins as f64 / (read_head + 1) as f64;
         if ins_rate > 0.2 {
@@ -266,20 +509,19 @@ pub fn eventalign(r: &mut Read, total_window: usize, emit_text: bool) {
             }
             j += 1;
         }
-        let query_span = hi_q as i32 - lo_q as i32;
-        let indel_score = query_span - (wl as i32 - k as i32 + 1);
         if means.len() < 2 {
             ri += wl;
             continue;
         }
         let reference_coord: i32 =
             if r.is_reverse { r.ref_end - ri as i32 - (k / 2) as i32 } else { r.ref_start + ri as i32 + (k / 2) as i32 };
-        let (_, labels) = builtin_viterbi(&means, snippet, r.scalings, false);
+        builtin_viterbi(&means, snippet, r.scalings, false, &mut viterbi);
+        let labels = &viterbi.path;
 
         let mut last_m_ev = 0usize;
         let mut last_m_ref = 0usize;
         let mut ev_idx = 0usize;
-        for &(pos, lab) in &labels {
+        for &(pos, lab) in labels {
             if lab == LABEL_M {
                 last_m_ev = ev_idx;
                 last_m_ref = pos as usize;
@@ -290,7 +532,7 @@ pub fn eventalign(r: &mut Read, total_window: usize, emit_text: bool) {
         }
 
         ev_idx = 0;
-        for &(pos, lab) in &labels {
+        for &(pos, lab) in labels {
             if lab == LABEL_D {
                 continue;
             }
@@ -329,7 +571,7 @@ pub fn eventalign(r: &mut Read, total_window: usize, emit_text: bool) {
                                 out.push('\n');
                             }
                         }
-                        None => r.add_signal(kmer_strand, event_coord, idx_query, idx_ref, scaled, indel_score),
+                        None => r.add_signal(kmer_strand, event_coord, idx_query, idx_ref, scaled),
                     }
                 }
             } else if lab == LABEL_I && ev_idx < last_m_ev {
