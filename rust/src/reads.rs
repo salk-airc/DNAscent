@@ -21,32 +21,78 @@ pub struct Event {
     pub raw_hi: usize,
 }
 
-pub struct AlignedPosition {
+/// Embedding index of a run of bases: base-4 number plus one (zero is the padding row).
+fn bases_index(bases: &[u8]) -> u32 {
+    let mut r = 0u32;
+    for &b in bases {
+        r = r * 4 + base_index(b);
+    }
+    r + 1
+}
+
+/// One reference position that eventalign gave signal to, as the CNN takes it.
+pub struct AlignedPosition<'a> {
+    pub coord: u32,
     pub kmer: [u8; 9],
     pub query_idx: u32,
     pub ref_idx: u32,
-    pub signal: Vec<f64>,
-    pub quality: f64,
+    /// The position's first RAWDEPTH signal samples, zero-padded.
+    pub signal: &'a [f32],
 }
 
-impl AlignedPosition {
-    fn index(bases: &[u8]) -> u32 {
-        let mut r = 0u32;
-        for &b in bases {
-            r = r * 4 + base_index(b);
-        }
-        r + 1
-    }
+impl AlignedPosition<'_> {
     pub fn core_index(&self) -> u32 {
-        Self::index(&self.kmer[2..7])
+        bases_index(&self.kmer[2..7])
     }
     pub fn residual_index(&self) -> u32 {
-        Self::index(&[self.kmer[0], self.kmer[1], self.kmer[7], self.kmer[8]])
+        bases_index(&[self.kmer[0], self.kmer[1], self.kmer[7], self.kmer[8]])
     }
-    pub fn signal_feature(&self, out: &mut Vec<f32>) {
-        let n = self.signal.len().min(RAWDEPTH);
-        out.extend(self.signal[..n].iter().map(|&s| s as f32));
-        out.extend(std::iter::repeat(0.0f32).take(RAWDEPTH - n));
+}
+
+/// The reference positions of one read that have signal, keyed by reference coordinate. A read's coordinates are one
+/// contiguous range, so this is a table indexed by coordinate - base holding what the CNN reads: the k-mer and indices
+/// from the position's first sample, and its first RAWDEPTH samples in single precision.
+#[derive(Default)]
+pub struct AlignedPositions {
+    base: u32,
+    /// Samples kept per coordinate (at most RAWDEPTH); 0 means the position has none.
+    kept: Vec<u8>,
+    meta: Vec<([u8; 9], u32, u32)>,
+    signal: Vec<f32>,
+    present: usize,
+}
+
+impl AlignedPositions {
+    fn add(&mut self, base: u32, span: usize, kmer: &[u8], coord: u32, query_idx: u32, ref_idx: u32, sig: f64) {
+        if self.kept.is_empty() {
+            self.base = base;
+            self.kept = vec![0; span];
+            self.meta = vec![([0; 9], 0, 0); span];
+            self.signal = vec![0.0; span * RAWDEPTH];
+        }
+        let slot = (coord - self.base) as usize;
+        let n = self.kept[slot] as usize;
+        if n == 0 {
+            self.meta[slot] = (kmer[..9].try_into().unwrap(), query_idx, ref_idx);
+            self.present += 1;
+        }
+        if n < RAWDEPTH {
+            self.signal[slot * RAWDEPTH + n] = sig as f32;
+            self.kept[slot] = (n + 1) as u8;
+        }
+    }
+
+    /// Number of positions that have signal.
+    pub fn len(&self) -> usize {
+        self.present
+    }
+
+    fn get(&self, slot: usize) -> Option<AlignedPosition<'_>> {
+        if self.kept[slot] == 0 {
+            return None;
+        }
+        let (kmer, query_idx, ref_idx) = self.meta[slot];
+        Some(AlignedPosition { coord: self.base + slot as u32, kmer, query_idx, ref_idx, signal: &self.signal[slot * RAWDEPTH..(slot + 1) * RAWDEPTH] })
     }
 }
 
@@ -75,7 +121,7 @@ pub struct Read {
     pub signal_start_coord: i64,
     pub signal_length: i64,
     pub signal_trim: i64,
-    pub ref_coord_to_ap: BTreeMap<u32, AlignedPosition>,
+    pub ref_coord_to_ap: AlignedPositions,
     pub ref_coord_to_calls: BTreeMap<u32, (f64, f64)>,
     pub query_index_to_calls: BTreeMap<u32, (f64, f64)>,
     pub pod5_batch: usize,
@@ -130,7 +176,7 @@ impl Read {
             signal_start_coord,
             signal_length,
             signal_trim,
-            ref_coord_to_ap: BTreeMap::new(),
+            ref_coord_to_ap: AlignedPositions::default(),
             ref_coord_to_calls: BTreeMap::new(),
             query_index_to_calls: BTreeMap::new(),
             pod5_batch,
@@ -157,26 +203,19 @@ impl Read {
         r
     }
 
-    pub fn add_signal(&mut self, kmer: &[u8], ref_pos: u32, query_idx: u32, ref_idx: u32, sig: f64, quality: i32) {
-        self.ref_coord_to_ap
-            .entry(ref_pos)
-            .or_insert_with(|| AlignedPosition {
-                kmer: kmer[..9].try_into().unwrap(),
-                query_idx,
-                ref_idx,
-                signal: Vec::new(),
-                quality: quality as f64,
-            })
-            .signal
-            .push(sig);
+    pub fn add_signal(&mut self, kmer: &[u8], ref_pos: u32, query_idx: u32, ref_idx: u32, sig: f64) {
+        let span = (self.ref_end - self.ref_start).max(0) as usize;
+        self.ref_coord_to_ap.add(self.ref_start as u32, span, kmer, ref_pos, query_idx, ref_idx, sig);
     }
 
     /// Aligned positions in strand order (reference order for fwd, reversed for rev).
-    pub fn positions(&self) -> Box<dyn Iterator<Item = (&u32, &AlignedPosition)> + '_> {
+    pub fn positions(&self) -> Box<dyn Iterator<Item = AlignedPosition<'_>> + '_> {
+        let ap = &self.ref_coord_to_ap;
+        let slots = 0..ap.kept.len();
         if self.strand == "fwd" {
-            Box::new(self.ref_coord_to_ap.iter())
+            Box::new(slots.filter_map(|i| ap.get(i)))
         } else {
-            Box::new(self.ref_coord_to_ap.iter().rev())
+            Box::new(slots.rev().filter_map(|i| ap.get(i)))
         }
     }
 

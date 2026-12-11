@@ -126,14 +126,25 @@ fn detect_events(raw: &[f64]) -> Vec<RawEvent> {
     ev
 }
 
+/// log(1 / sqrt(2 pi)) in single precision, as the emission formula uses it.
+#[inline]
+fn log_inv_sqrt_2pi() -> f32 {
+    (0.3989422804014327f64).ln() as f32
+}
+
+/// Log emission of a rescaled event mean `x` under a k-mer's (mu, sigma), given ln_sigma = eln(sigma).
+#[inline(always)]
+fn log_emission(x: f64, mu: f64, sigma: f64, ln_sigma: f64, log_inv_sqrt_2pi: f32) -> f32 {
+    let a = ((x - mu) / sigma) as f32;
+    let p = log_inv_sqrt_2pi as f64 - ln_sigma + (-0.5f32 * a * a) as f64;
+    p as f32
+}
+
 #[inline]
 fn log_probability_match(model: &PoreModel, kmer_index: u32, event_mean: f64, shift: f64, scale: f64) -> f32 {
     let (mu, sigma) = model[kmer_index as usize];
     let x = (event_mean - shift) / scale;
-    let a = ((x - mu) / sigma) as f32;
-    let log_inv_sqrt_2pi = (0.3989422804014327f64).ln() as f32;
-    let p = log_inv_sqrt_2pi as f64 - crate::probability::eln(sigma) + (-0.5f32 * a * a) as f64;
-    p as f32
+    log_emission(x, mu, sigma, crate::probability::eln(sigma), log_inv_sqrt_2pi())
 }
 
 fn estimate_scaling_theil_sen(signals: &[f64], ranks: &[u32], s: PoreParameters, model: &PoreModel) -> PoreParameters {
@@ -179,6 +190,11 @@ fn estimate_scaling_theil_sen(signals: &[f64], ranks: &[u32], s: PoreParameters,
     PoreParameters { shift: s.shift + shift_corr * s.scale, scale: s.scale * scale_corr, events_per_base: 0.0 }
 }
 
+thread_local! {
+    /// The banded alignment's trace matrix and band corners, kept between reads so each read does not allocate them.
+    static BAND_SCRATCH: std::cell::Cell<(Vec<u8>, Vec<(i64, i64)>)> = const { std::cell::Cell::new((Vec::new(), Vec::new())) };
+}
+
 const FROM_D: u8 = 0;
 const FROM_U: u8 = 1;
 const FROM_L: u8 = 2;
@@ -201,10 +217,17 @@ fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_r
     let n_cols = n_kmers + 1;
     let n_bands = n_rows + n_cols;
     let bw = bandwidth as usize;
-    let mut bands = vec![f32::NEG_INFINITY; n_bands * bw];
-    let mut trace = vec![0u8; n_bands * bw];
+    // Scores are needed only for the two bands before the one being filled, so three rows are kept and reused in turn
+    // (band b lives in row b % 3). The scan for the best end point reads one more cell per event, the one against the
+    // last k-mer; `last_kmer` keeps those. The trace and the band corners are needed whole, in memory kept per thread.
+    let mut bands = vec![f32::NEG_INFINITY; 3 * bw];
+    let mut last_kmer = vec![f32::NEG_INFINITY; n_events];
+    let (mut trace, mut ll) = BAND_SCRATCH.with(|c| c.take());
+    trace.clear();
+    trace.resize(n_bands * bw, 0u8);
     // lower-left (event_idx, kmer_idx) of each band
-    let mut ll: Vec<(i64, i64)> = vec![(0, 0); n_bands];
+    ll.clear();
+    ll.resize(n_bands, (0i64, 0i64));
     ll[0] = (half - 1, -1 - half);
     ll[1] = (ll[0].0 + 1, ll[0].1);
     let valid = |o: i64| o >= 0 && o < bandwidth;
@@ -217,20 +240,41 @@ fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_r
     let shift = r.scalings.shift;
     let scale = r.scalings.scale;
     let means: Vec<f64> = r.events.iter().map(|e| e.mean).collect();
+    // log_probability_match's per-event and per-k-mer terms, worked out once instead of in every cell: the rescaled event
+    // mean, and each k-mer's (mu, sigma, eln(sigma)). A negative sigma makes eln panic, so then every cell calls
+    // log_probability_match as before and the panic comes where it always did.
+    let xs: Vec<f64> = means.iter().map(|&m| (m - shift) / scale).collect();
+    let precomputed = ranks_query.iter().all(|&rank| !(model[rank as usize].1 < 0.0));
+    let kmers: Vec<(f64, f64, f64)> = if precomputed {
+        ranks_query.iter().map(|&rank| { let (mu, sigma) = model[rank as usize]; (mu, sigma, crate::probability::eln(sigma)) }).collect()
+    } else {
+        Vec::new()
+    };
+    let c0 = log_inv_sqrt_2pi();
+    let emission = |ei: usize, ki: usize| -> f32 {
+        if precomputed {
+            let (mu, sigma, ln_sigma) = kmers[ki];
+            log_emission(xs[ei], mu, sigma, ln_sigma, c0)
+        } else {
+            log_probability_match(model, ranks_query[ki], means[ei], shift, scale)
+        }
+    };
 
     for b in 2..n_bands {
-        let lls = bands[(b - 1) * bw];
-        let urs = bands[(b - 1) * bw + bw - 1];
+        let (row, row1, row2) = ((b % 3) * bw, ((b - 1) % 3) * bw, ((b - 2) % 3) * bw);
+        bands[row..row + bw].fill(f32::NEG_INFINITY);
+        let lls = bands[row1];
+        let urs = bands[row1 + bw - 1];
         let right = if lls == f32::NEG_INFINITY && urs == f32::NEG_INFINITY { b % 2 == 1 } else { lls < urs };
         ll[b] = if right { (ll[b - 1].0, ll[b - 1].1 + 1) } else { (ll[b - 1].0 + 1, ll[b - 1].1) };
         let trim_off = -1 - ll[b].1;
         if valid(trim_off) {
             let event_idx = (ll[b].0 - trim_off) as u32; // unsigned in the C++
             if (event_idx as usize) < n_events {
-                bands[b * bw + trim_off as usize] = (lp_trim * (event_idx as f64 + 1.0)) as f32;
+                bands[row + trim_off as usize] = (lp_trim * (event_idx as f64 + 1.0)) as f32;
                 trace[b * bw + trim_off as usize] = FROM_U;
             } else {
-                bands[b * bw + trim_off as usize] = f32::NEG_INFINITY;
+                bands[row + trim_off as usize] = f32::NEG_INFINITY;
             }
         }
         let kmer_min = -ll[b].1;
@@ -243,14 +287,13 @@ fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_r
         for off in min_off..max_off {
             let ei = ll[b].0 - off;
             let ki = ll[b].1 + off;
-            let rank = ranks_query[ki as usize];
             let off_up = p1.0 - (ei - 1);
             let off_left = (ki - 1) - p1.1;
             let off_diag = (ki - 1) - p2.1;
-            let up = if valid(off_up) { bands[(b - 1) * bw + off_up as usize] } else { f32::NEG_INFINITY };
-            let left = if valid(off_left) { bands[(b - 1) * bw + off_left as usize] } else { f32::NEG_INFINITY };
-            let diag = if valid(off_diag) { bands[(b - 2) * bw + off_diag as usize] } else { f32::NEG_INFINITY };
-            let lp_em = log_probability_match(model, rank, means[ei as usize], shift, scale);
+            let up = if valid(off_up) { bands[row1 + off_up as usize] } else { f32::NEG_INFINITY };
+            let left = if valid(off_left) { bands[row1 + off_left as usize] } else { f32::NEG_INFINITY };
+            let diag = if valid(off_diag) { bands[row2 + off_diag as usize] } else { f32::NEG_INFINITY };
+            let lp_em = emission(ei as usize, ki as usize);
             let score_d = ((diag as f64 + lp_step) + lp_em as f64) as f32;
             let score_u = ((up as f64 + lp_stay) + lp_em as f64) as f32;
             let score_l = (left as f64 + lp_skip) as f32;
@@ -260,7 +303,10 @@ fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_r
             from = if max_score == score_u { FROM_U } else { from };
             max_score = if score_l > max_score { score_l } else { max_score };
             from = if max_score == score_l { FROM_L } else { from };
-            bands[b * bw + off as usize] = max_score;
+            bands[row + off as usize] = max_score;
+            if ki == n_kmers as i64 - 1 {
+                last_kmer[ei as usize] = max_score;
+            }
             trace[b * bw + off as usize] = from;
         }
     }
@@ -270,15 +316,12 @@ fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_r
     let mut max_score = f32::NEG_INFINITY;
     let mut cur_e: i64 = 0;
     let mut cur_k: i64 = n_kmers as i64 - 1;
+    // a cell that was never filled holds -inf and cannot win, exactly as a cell outside its band could not
     for e in 0..n_events {
-        let b = (e as i64 + 1 + cur_k + 1) as usize;
-        let off = ll[b].0 - e as i64;
-        if valid(off) {
-            let s = (bands[b * bw + off as usize] as f64 + (n_events - e) as f64 * lp_trim) as f32;
-            if s > max_score {
-                max_score = s;
-                cur_e = e as i64;
-            }
+        let s = (last_kmer[e] as f64 + (n_events - e) as f64 * lp_trim) as f32;
+        if s > max_score {
+            max_score = s;
+            cur_e = e as i64;
         }
     }
 
@@ -290,8 +333,7 @@ fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_r
     let mut cleaned_signals = Vec::new();
     while cur_k >= 0 && cur_e >= 0 {
         r.event_alignment.push((cur_e as u32, cur_k as u32));
-        let rank = ranks_query[cur_k as usize];
-        sum_emission += log_probability_match(model, rank, means[cur_e as usize], shift, scale) as f64;
+        sum_emission += emission(cur_e as usize, cur_k as usize) as f64;
         n_aligned += 1.0;
         let b = (cur_e + 1 + cur_k + 1) as usize;
         let off = ll[b].0 - cur_e;
@@ -327,6 +369,7 @@ fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_r
     } else if cleaned_signals.len() < 100 || cleaned_ranks.len() < 100 {
         r.event_alignment.clear();
     }
+    BAND_SCRATCH.with(|c| c.set((trace, ll)));
     (cleaned_signals, cleaned_ranks)
 }
 
@@ -389,4 +432,38 @@ fn estimate_scaling_quantiles(signal_means: &[f64], ranks: &[u32], model: &PoreM
     let mq = quantile_medians(&model_means, 10);
     let (slope, intercept) = linear_regression(&mq, &sq);
     PoreParameters { shift: intercept, scale: slope, events_per_base: 0.0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The split emission gives log_probability_match's bits for every k-mer of both pore models over a range of events.
+    #[test]
+    fn log_emission_matches_log_probability_match() {
+        let cfg = config();
+        let c0 = log_inv_sqrt_2pi();
+        let mut x: u64 = 88172645463325252;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for model in [&cfg.pore_model, &cfg.unlabelled_model] {
+            for _ in 0..200_000 {
+                let rank = (rnd() % model.len() as u64) as u32;
+                let mean = (rnd() % 250_000) as f64 / 1000.0;
+                let shift = (rnd() % 2000) as f64 / 10.0 - 50.0;
+                let scale = 1.0 + (rnd() % 4000) as f64 / 100.0;
+                let (mu, sigma) = model[rank as usize];
+                if sigma < 0.0 {
+                    continue;
+                }
+                let want = log_probability_match(model, rank, mean, shift, scale);
+                let got = log_emission((mean - shift) / scale, mu, sigma, crate::probability::eln(sigma), c0);
+                assert_eq!(got.to_bits(), want.to_bits());
+            }
+        }
+    }
 }

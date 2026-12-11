@@ -127,13 +127,15 @@ fn parse_args(argv: &[String]) -> Args {
     a
 }
 
-fn header(a: &Args) -> String {
+/// `compute` is where the model ran: "GPU" or "CPU".
+fn header(a: &Args, compute: &str) -> String {
     format!(
-        "#Alignment {}\n#Genome {}\n#Index {}\n#Threads {}\n#Compute CPU\n#Mode CNN\n#MappingQuality {}\n#MappingLength {}\n#SystemStartTime {}\n#Software {}\n#Version {}\n#Commit {}\n",
+        "#Alignment {}\n#Genome {}\n#Index {}\n#Threads {}\n#Compute {}\n#Mode CNN\n#MappingQuality {}\n#MappingLength {}\n#SystemStartTime {}\n#Software {}\n#Version {}\n#Commit {}\n",
         a.bam,
         a.reference,
         a.index,
         a.threads,
+        compute,
         a.min_q as u32,
         a.min_l as u32,
         crate::common::local_time("%d/%m/%Y %H:%M:%S"),
@@ -338,11 +340,11 @@ pub fn run_cnn(r: &mut Read, model: &Net, human_readable: bool) {
     let mut res = Vec::with_capacity(n);
     let mut sig = Vec::with_capacity(n * RAWDEPTH);
     let mut info = Vec::with_capacity(n);
-    for (&coord, ap) in r.positions() {
+    for ap in r.positions() {
         core.push(ap.core_index());
         res.push(ap.residual_index());
-        ap.signal_feature(&mut sig);
-        info.push((coord, ap.ref_idx, ap.query_idx, ap.kmer));
+        sig.extend_from_slice(ap.signal);
+        info.push((ap.coord, ap.ref_idx, ap.query_idx, ap.kmer));
     }
     let out = model.predict(&core, &res, &sig);
     let mut lines = Vec::new();
@@ -473,7 +475,9 @@ pub fn detect_main(argv: &[String]) -> i32 {
     let mut out = if a.human_readable {
         let f = std::fs::File::create(&a.output).unwrap_or_else(|_| throw("IOerror", format!("Could not open file: {}", a.output)));
         let mut w = std::io::BufWriter::new(f);
-        w.write_all(header(&a).as_bytes()).unwrap();
+        // the device the model is on, which is the CPU when --GPU was given but the device could not be used
+        let compute = if matches!(model, Some(Net::Gpu(_))) { "GPU" } else { "CPU" };
+        w.write_all(header(&a, compute).as_bytes()).unwrap();
         Out::Text(w)
     } else {
         let h = bam::Header::from_template(&hdr);
