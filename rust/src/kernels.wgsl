@@ -116,27 +116,6 @@ fn dwconv(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: v
     dst[idx] = acc;
 }
 
-// dst = act((dst + b) * sc + of) on rows holding a position, 0 on gap rows. p.a: b, p.b: sc, p.c: of, p.m: rows,
-// p.n: c, p.f: tanh or not
-@compute @workgroup_size(256)
-fn affine(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-    let idx = flat(wid, nwg, li);
-    if (idx >= p.m * p.n) { return; }
-    let r = idx / p.n;
-    let ch = idx % p.n;
-    if (inp[VALID + r] == 0u) { dst[idx] = 0.0; return; }
-    let v = (dst[idx] + w[p.a + ch]) * w[p.b + ch] + w[p.c + ch];
-    dst[idx] = select(v, tanh_fast(v), p.f != 0u);
-}
-
-// dst = tanh(dst + src) on rows holding a position. p.m: rows, p.n: c
-@compute @workgroup_size(256)
-fn resadd(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
-    let idx = flat(wid, nwg, li);
-    if (idx >= p.m * p.n) { return; }
-    dst[idx] = select(0.0, tanh_fast(dst[idx] + src[idx]), inp[VALID + idx / p.n] != 0u);
-}
-
 // 64 features -> softmax over 3 classes. p.b: w [64, 3], p.c: b, p.m: rows
 @compute @workgroup_size(128)
 fn dense_softmax(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
@@ -161,50 +140,74 @@ fn dense_softmax(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocatio
     dst[r * 3u + 2u] = e2 / t;
 }
 
-// Row-major C[M,N] (+)= A[M,K] B[K,N] with A = src from element p.a, B = w from p.b, C = dst from p.c.
-// p.m: M, p.n: N (a multiple of 64), p.k: K (a multiple of 16), p.f: accumulate. 256 threads, 4x4 outputs each.
+// One dispatch per convolution over row-major src [rows, K]: dst [rows, N] = post(sum over taps j of src[r + j - pad] W[j])
+// on rows holding a position and 0 on gap rows. Each tap's products are summed on their own and the taps added in order;
+// post is v = (sum + b) * sc + of, then tanh(v) if asked, or tanh(dst + v) for the residual add.
+// p.b: W [taps, K, N], p.a: b, p.c: sc, p.g: of, p.m: rows, p.n: N (a multiple of 64), p.k: K (a multiple of 16),
+// p.f: taps, + 256 for tanh, + 512 for the residual add. 256 threads, 4x4 outputs each.
 var<workgroup> As: array<f32, 1088>;  // [16][68]
 var<workgroup> Bs: array<f32, 1024>;  // [16][64]
 @compute @workgroup_size(256)
-fn sgemm(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+fn conv(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let tx = li % 16u;
     let ty = li / 16u;
     let m0 = wid.y * 64u;
     let n0 = wid.x * 64u;
+    let taps = p.f & 255u;
+    let pad = i32((taps - 1u) / 2u);
+    var tot: array<f32, 16>;
     var acc: array<f32, 16>;
-    for (var i = 0u; i < 16u; i++) { acc[i] = 0.0; }
-    for (var k0 = 0u; k0 < p.k; k0 += 16u) {
-        for (var i = li; i < 1024u; i += 256u) {
-            let r = i / 16u;
-            let c = i % 16u;
-            let gr = m0 + r;
-            var v = 0.0;
-            if (gr < p.m) { v = src[p.a + gr * p.k + k0 + c]; }
-            As[c * 68u + r] = v;
-        }
-        for (var i = li; i < 1024u; i += 256u) {
-            let r = i / 64u;
-            let c = i % 64u;
-            Bs[r * 64u + c] = w[p.b + (k0 + r) * p.n + n0 + c];
-        }
-        workgroupBarrier();
-        for (var k = 0u; k < 16u; k++) {
-            var a: array<f32, 4>;
-            var b: array<f32, 4>;
-            for (var i = 0u; i < 4u; i++) { a[i] = As[k * 68u + ty * 4u + i]; }
-            for (var j = 0u; j < 4u; j++) { b[j] = Bs[k * 64u + tx * 4u + j]; }
-            for (var i = 0u; i < 4u; i++) {
-                for (var j = 0u; j < 4u; j++) { acc[i * 4u + j] += a[i] * b[j]; }
+    for (var t = 0u; t < taps; t++) {
+        let bo = p.b + t * p.k * p.n;
+        let q0 = i32(m0) + i32(t) - pad;
+        for (var i = 0u; i < 16u; i++) { acc[i] = 0.0; }
+        for (var k0 = 0u; k0 < p.k; k0 += 16u) {
+            for (var i = li; i < 1024u; i += 256u) {
+                let r = i / 16u;
+                let c = i % 16u;
+                let q = q0 + i32(r);
+                var v = 0.0;
+                if (q >= 0 && q < i32(p.m)) { v = src[u32(q) * p.k + k0 + c]; }
+                As[c * 68u + r] = v;
             }
+            for (var i = li; i < 1024u; i += 256u) {
+                let r = i / 64u;
+                let c = i % 64u;
+                Bs[r * 64u + c] = w[bo + (k0 + r) * p.n + n0 + c];
+            }
+            workgroupBarrier();
+            for (var k = 0u; k < 16u; k++) {
+                var a: array<f32, 4>;
+                var b: array<f32, 4>;
+                for (var i = 0u; i < 4u; i++) { a[i] = As[k * 68u + ty * 4u + i]; }
+                for (var j = 0u; j < 4u; j++) { b[j] = Bs[k * 64u + tx * 4u + j]; }
+                for (var i = 0u; i < 4u; i++) {
+                    for (var j = 0u; j < 4u; j++) { acc[i * 4u + j] += a[i] * b[j]; }
+                }
+            }
+            workgroupBarrier();
         }
-        workgroupBarrier();
+        for (var i = 0u; i < 16u; i++) {
+            if (t == 0u) { tot[i] = acc[i]; } else { tot[i] = tot[i] + acc[i]; }
+        }
     }
     for (var i = 0u; i < 4u; i++) {
         let r = m0 + ty * 4u + i;
         if (r >= p.m) { continue; }
-        let c = p.c + r * p.n + n0 + tx * 4u;
+        let o = r * p.n + n0 + tx * 4u;
+        let live = inp[VALID + r] != 0u;
         for (var j = 0u; j < 4u; j++) {
-            dst[c + j] = select(acc[i * 4u + j], dst[c + j] + acc[i * 4u + j], p.f != 0u);
+            let ch = n0 + tx * 4u + j;
+            var v = 0.0;
+            if (live) {
+                v = (tot[i * 4u + j] + w[p.a + ch]) * w[p.c + ch] + w[p.g + ch];
+                if ((p.f & 512u) != 0u) {
+                    v = tanh_fast(dst[o + j] + v);
+                } else if ((p.f & 256u) != 0u) {
+                    v = tanh_fast(v);
+                }
+            }
+            dst[o + j] = v;
         }
     }
 }
