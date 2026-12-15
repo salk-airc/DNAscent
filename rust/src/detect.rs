@@ -124,6 +124,9 @@ fn parse_args(argv: &[String]) -> Args {
         throw("OverwriteFailure", "Output filename would overwrite one of the input files.");
     }
     a.threads = a.threads.max(1);
+    if a.gpu.is_some() && a.threads == 1 {
+        eprintln!("Warning: --GPU with 1 CPU thread (the default) leaves the GPU mostly idle, because CPU threads prepare the reads it runs on. Set -t to the number of CPUs, for example -t $(nproc).");
+    }
     a
 }
 
