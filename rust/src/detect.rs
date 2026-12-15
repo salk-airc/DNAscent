@@ -440,7 +440,8 @@ fn process(rec: bam::Record, names: &[String], index: &HashMap<String, IndexEntr
         ll_across_read(&mut r, 12);
     } else {
         eventalign(&mut r, config().window_length_align, false);
-        if !r.qc_passed {
+        // A short read can pass QC with no aligned positions; the C++ aborts the whole run on it.
+        if !r.qc_passed || r.ref_coord_to_ap.len() == 0 {
             return Outcome::Failed;
         }
         run_cnn(&mut r, model.unwrap(), a.human_readable);
