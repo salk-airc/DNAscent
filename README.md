@@ -34,7 +34,7 @@ apptainer run DNAscent.sif index -f pod5/ -o index.dnascent
 ```
 Run detection on the GPU:
 ```shell
-apptainer run --nv DNAscent.sif detect -b alignment.bam -r reference.fasta -i index.dnascent -o detect.bam --GPU 0
+apptainer run --nv DNAscent.sif detect -b alignment.bam -r reference.fasta -i index.dnascent -o detect.bam --GPU 0 -t $(nproc)
 ```
 On a Slurm cluster, run the `detect` line inside a job that requests a GPU.
 
@@ -45,7 +45,7 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$PWD":/data ghcr.io/salk-airc/dnascen
 ```
 Run detection on the GPU:
 ```shell
-docker run --rm --gpus all -u "$(id -u):$(id -g)" -v "$PWD":/data ghcr.io/salk-airc/dnascent:latest detect -b alignment.bam -r reference.fasta -i index.dnascent -o detect.bam --GPU 0
+docker run --rm --gpus all -u "$(id -u):$(id -g)" -v "$PWD":/data ghcr.io/salk-airc/dnascent:latest detect -b alignment.bam -r reference.fasta -i index.dnascent -o detect.bam --GPU 0 -t $(nproc)
 ```
 For an AMD or Intel GPU, replace `--gpus all` with `--device /dev/dri --group-add "$(getent group render | cut -d: -f3)"`.
 
@@ -66,12 +66,12 @@ podman run --rm -v "$PWD":/data ghcr.io/salk-airc/dnascent:latest index -f pod5/
 ```
 Run detection on the GPU:
 ```shell
-podman run --rm --device /dev/dri -v "$PWD":/data ghcr.io/salk-airc/dnascent:latest detect -b alignment.bam -r reference.fasta -i index.dnascent -o detect.bam --GPU 0
+podman run --rm --device /dev/dri -v "$PWD":/data ghcr.io/salk-airc/dnascent:latest detect -b alignment.bam -r reference.fasta -i index.dnascent -o detect.bam --GPU 0 -t $(sysctl -n hw.ncpu)
 ```
 Docker Desktop and OrbStack cannot pass the GPU into a container. With them, use the Docker lines above without `--gpus all` and `--GPU 0`, and the model runs on the CPU.
 
 ### What to expect
-With a GPU, `detect` prints `Running the model on` followed by the GPU's name. If it can't reach the GPU, it prints a warning and runs on the CPU instead. The results are the same, only slower. `-t N` sets the number of CPU threads; on a GPU node, give `detect` as many as the node has.
+With a GPU, `detect` prints `Running the model on` followed by the GPU's name. If it can't reach the GPU, it prints a warning and runs on the CPU instead. The results are the same, only slower. `-t N` sets the number of CPU threads. With a GPU, use every CPU you have: CPU threads prepare each read before the GPU scores it, so with few threads the GPU sits idle. On an NVIDIA A40, 16 threads kept the GPU 64% busy and 48 threads kept it 95% busy. The default is 1 thread, and `detect` prints a warning if you use `--GPU` with it.
 
 NVIDIA GPUs from the Maxwell generation onward run through CUDA, and the host needs only the NVIDIA driver. Other GPUs run through Vulkan. To force one path, set `DNASCENT_GPU_BACKEND=cuda` or `DNASCENT_GPU_BACKEND=wgpu`.
 
