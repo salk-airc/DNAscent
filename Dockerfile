@@ -54,8 +54,9 @@ LABEL org.opencontainers.image.title="DNAscent" \
       org.opencontainers.image.version="${DNASCENT_VERSION}"
 
 # Vulkan loader and Mesa drivers for --GPU on AMD, Intel and (through Venus) Apple GPUs. NVIDIA GPUs use CUDA from the host driver; the ICD
-# manifest and libXext let Vulkan reach them too when the host driver's libGLX_nvidia is mounted (apptainer --nv)
-RUN apt-get update && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers libxext6 && rm -rf /var/lib/apt/lists/* \
+# manifest and libXext let Vulkan reach them too when the host driver's libGLX_nvidia is mounted (apptainer --nv).
+# procps gives Nextflow the ps it needs to measure tasks.
+RUN apt-get update && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers libxext6 procps && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /etc/vulkan/icd.d && echo '{"file_format_version": "1.0.1", "ICD": {"library_path": "libGLX_nvidia.so.0", "api_version": "1.3"}}' > /etc/vulkan/icd.d/nvidia_icd.json
 
 # DNAscent finds pore_models/ and dnn_models/ by walking up from its own path
@@ -68,5 +69,10 @@ ENV PATH=/app/DNAscent/bin:$PATH \
     HDF5_PLUGIN_PATH=/app/vbz \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility
 
+# `docker run <image> detect ...` runs DNAscent; a command on the PATH (the bash that Nextflow on AWS Batch
+# passes) runs as given
+RUN printf '#!/bin/sh\ncommand -v "$1" >/dev/null 2>&1 && exec "$@"\nexec DNAscent "$@"\n' > /usr/local/bin/dnascent-entry \
+    && chmod +x /usr/local/bin/dnascent-entry
+
 WORKDIR /data
-ENTRYPOINT ["DNAscent"]
+ENTRYPOINT ["dnascent-entry"]
