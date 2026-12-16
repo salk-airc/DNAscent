@@ -91,23 +91,6 @@ extern "C" __global__ void dwconv(const float* __restrict__ x, const float* __re
     y[idx] = acc;
 }
 
-// y = act((y + b) * sc + of) on rows holding a position, 0 on gap rows
-extern "C" __global__ void affine(float* __restrict__ y, const float* __restrict__ b, const float* __restrict__ sc, const float* __restrict__ of,
-        const unsigned char* __restrict__ valid, int rows, int c, int act) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= rows * c) return;
-    int r = idx / c, ch = idx - r * c;
-    if (!valid[r]) { y[idx] = 0.f; return; }
-    float v = (y[idx] + b[ch]) * sc[ch] + of[ch];
-    y[idx] = act ? tanh_fast(v) : v;
-}
-
-extern "C" __global__ void resadd(float* __restrict__ z, const float* __restrict__ s, const unsigned char* __restrict__ valid, int rows, int c) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= rows * c) return;
-    z[idx] = valid[idx / c] ? tanh_fast(z[idx] + s[idx]) : 0.f;
-}
-
 extern "C" __global__ void dense_softmax(const float* __restrict__ y, const float* __restrict__ w, const float* __restrict__ b, float* __restrict__ out, int rows) {
     int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= rows) return;
@@ -121,51 +104,73 @@ extern "C" __global__ void dense_softmax(const float* __restrict__ y, const floa
     out[r * 3] = e0 / s; out[r * 3 + 1] = e1 / s; out[r * 3 + 2] = e2 / s;
 }
 
-// Row-major C[M,N] (+)= A[M,K] B[K,N]; N a multiple of 64, K a multiple of 16. 256 threads, 4x4 outputs each.
+// One launch per convolution over row-major x [rows, K]: y [rows, N] = post(sum over taps j of x[r + j - pad] W[j]) on rows
+// holding a position and 0 on gap rows, W [taps, K, N], N a multiple of 64, K a multiple of 16. Each tap's products are
+// summed on their own and the taps added in order; post is v = (sum + b) * sc + of, then tanh(v) if act, or
+// tanh(res + v) when res is given (the residual add; y may be res). 256 threads, 4x4 outputs each.
 #define BM 64
 #define BN 64
 #define BK 16
-extern "C" __global__ void __launch_bounds__(256) sgemm(const float* __restrict__ A, const float* __restrict__ B, float* __restrict__ C,
-        int M, int N, int K, int accumulate) {
+extern "C" __global__ void __launch_bounds__(256) conv(const float* __restrict__ x, const float* __restrict__ W, float* y,
+        const float* __restrict__ b, const float* __restrict__ sc, const float* __restrict__ of,
+        const unsigned char* __restrict__ valid, const float* res, int rows, int N, int K, int taps, int act) {
     __shared__ float As[BK][BM + 4];
     __shared__ float Bs[BK][BN];
     int tx = threadIdx.x % 16, ty = threadIdx.x / 16;
-    int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
-    float acc[4][4];
-    #pragma unroll
-    for (int i = 0; i < 4; i++)
+    int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN, pad = (taps - 1) / 2;
+    float tot[4][4], acc[4][4];
+    for (int t = 0; t < taps; t++) {
+        const float* B = W + (size_t)t * K * N;
+        int q0 = m0 + t - pad;
         #pragma unroll
-        for (int j = 0; j < 4; j++) acc[i][j] = 0.f;
-    for (int k0 = 0; k0 < K; k0 += BK) {
-        for (int i = threadIdx.x; i < BM * BK; i += 256) {
-            int r = i / BK, c = i % BK, gr = m0 + r;
-            As[c][r] = gr < M ? A[(size_t)gr * K + k0 + c] : 0.f;
-        }
-        for (int i = threadIdx.x; i < BK * BN; i += 256) {
-            int r = i / BN, c = i % BN;
-            Bs[r][c] = B[(size_t)(k0 + r) * N + n0 + c];
-        }
-        __syncthreads();
-        #pragma unroll
-        for (int k = 0; k < BK; k++) {
-            float a[4], b[4];
+        for (int i = 0; i < 4; i++)
             #pragma unroll
-            for (int i = 0; i < 4; i++) a[i] = As[k][ty * 4 + i];
+            for (int j = 0; j < 4; j++) acc[i][j] = 0.f;
+        for (int k0 = 0; k0 < K; k0 += BK) {
+            for (int i = threadIdx.x; i < BM * BK; i += 256) {
+                int r = i / BK, c = i % BK, q = q0 + r;
+                As[c][r] = q >= 0 && q < rows ? x[(size_t)q * K + k0 + c] : 0.f;
+            }
+            for (int i = threadIdx.x; i < BK * BN; i += 256) {
+                int r = i / BN, c = i % BN;
+                Bs[r][c] = B[(size_t)(k0 + r) * N + n0 + c];
+            }
+            __syncthreads();
             #pragma unroll
-            for (int j = 0; j < 4; j++) b[j] = Bs[k][tx * 4 + j];
-            #pragma unroll
-            for (int i = 0; i < 4; i++)
+            for (int k = 0; k < BK; k++) {
+                float a[4], w[4];
                 #pragma unroll
-                for (int j = 0; j < 4; j++) acc[i][j] += a[i] * b[j];
+                for (int i = 0; i < 4; i++) a[i] = As[k][ty * 4 + i];
+                #pragma unroll
+                for (int j = 0; j < 4; j++) w[j] = Bs[k][tx * 4 + j];
+                #pragma unroll
+                for (int i = 0; i < 4; i++)
+                    #pragma unroll
+                    for (int j = 0; j < 4; j++) acc[i][j] += a[i] * w[j];
+            }
+            __syncthreads();
         }
-        __syncthreads();
+        #pragma unroll
+        for (int i = 0; i < 4; i++)
+            #pragma unroll
+            for (int j = 0; j < 4; j++) tot[i][j] = t ? tot[i][j] + acc[i][j] : acc[i][j];
     }
     #pragma unroll
     for (int i = 0; i < 4; i++) {
         int r = m0 + ty * 4 + i;
-        if (r >= M) continue;
-        float* c = C + (size_t)r * N + n0 + tx * 4;
+        if (r >= rows) continue;
+        size_t o = (size_t)r * N + n0 + tx * 4;
+        bool live = valid[r];
         #pragma unroll
-        for (int j = 0; j < 4; j++) c[j] = accumulate ? c[j] + acc[i][j] : acc[i][j];
+        for (int j = 0; j < 4; j++) {
+            int ch = n0 + tx * 4 + j;
+            float v = 0.f;
+            if (live) {
+                v = (tot[i][j] + b[ch]) * sc[ch] + of[ch];
+                if (res) v = tanh_fast(res[o + j] + v);
+                else if (act) v = tanh_fast(v);
+            }
+            y[o + j] = v;
+        }
     }
 }

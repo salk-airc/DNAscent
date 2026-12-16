@@ -116,11 +116,9 @@ struct DBn {
 struct Device {
     name: String,
     api: Api,
-    f_gemm: *mut c_void,
+    f_conv: *mut c_void,
     f_gru: *mut c_void,
     f_dw: *mut c_void,
-    f_aff: *mut c_void,
-    f_res: *mut c_void,
     f_dense: *mut c_void,
     gru: Ptr,
     ec: Ptr,
@@ -176,8 +174,7 @@ impl Device {
             api.check(unsafe { cu_module_get_function(&mut f, module, name.as_ptr()) }, "cuModuleGetFunction")?;
             Ok(f)
         };
-        let (f_gru, f_dw, f_aff, f_res, f_dense, f_gemm) =
-            (func(c"gru_embed")?, func(c"dwconv")?, func(c"affine")?, func(c"resadd")?, func(c"dense_softmax")?, func(c"sgemm")?);
+        let (f_gru, f_dw, f_dense, f_conv) = (func(c"gru_embed")?, func(c"dwconv")?, func(c"dense_softmax")?, func(c"conv")?);
 
         let mut p = Vec::with_capacity(2544);
         for v in [&m.gru1.w, &m.gru1.bi, &m.gru1.br, &m.gru1.u, &m.gru2.w, &m.gru2.bi, &m.gru2.br, &m.gru2.u] {
@@ -196,11 +193,9 @@ impl Device {
         }
         Ok(Device {
             name: device_name(&api._libs[0], dev),
-            f_gemm,
+            f_conv,
             f_gru,
             f_dw,
-            f_aff,
-            f_res,
             f_dense,
             gru: api.to_device(&p)?,
             ec: api.to_device(&m.emb_core)?,
@@ -225,63 +220,39 @@ impl Device {
         })
     }
 
-    /// Row-major y[GAP..rows-GAP] (+)= x[GAP+shift..] * w, x [rows, cin], w [cin, cout].
-    fn gemm(&self, x: Ptr, shift: isize, w: Ptr, y: Ptr, rows: usize, cin: usize, cout: usize, accumulate: bool) -> Res {
-        let m = rows - 2 * GAP;
-        let a = (x as i64 + ((GAP as isize + shift) * cin as isize * 4) as i64) as Ptr;
-        let c = y + (GAP * cout * 4) as Ptr;
-        let (m_i, n_i, k_i, acc) = (m as c_int, cout as c_int, cin as c_int, accumulate as c_int);
-        self.api.launch2(self.f_gemm, ((cout / 64) as u32, m.div_ceil(64) as u32), 256, &mut args!(a, w, c, m_i, n_i, k_i, acc))
-    }
-
-    fn conv(&self, c: &DConv, x: Ptr, y: Ptr, rows: usize) -> Res {
-        let pad = (c.k - 1) / 2;
-        for j in 0..c.k {
-            self.gemm(x, j as isize - pad as isize, c.w + (j * c.cin * c.cout * 4) as Ptr, y, rows, c.cin, c.cout, j > 0)?;
-        }
-        Ok(())
-    }
-
-    fn affine(&self, y: Ptr, b: Ptr, sc: Ptr, of: Ptr, rows: usize, c: usize, act: bool) -> Res {
-        let (rows_i, c_i, act_i) = (rows as c_int, c as c_int, act as c_int);
-        self.api.launch(self.f_aff, rows * c, 256, &mut args!(y, b, sc, of, self.valid, rows_i, c_i, act_i))
+    /// One launch: y [rows, cout] = the k-tap convolution of x [rows, cin] with w [k, cin, cout], then bias, batch norm
+    /// (sc, of) and tanh if act, on rows holding a position and 0 on gap rows. With res, y = tanh(res + that) instead:
+    /// the block's residual add.
+    #[allow(clippy::too_many_arguments)]
+    fn conv(&self, x: Ptr, w: Ptr, k: usize, cin: usize, cout: usize, b: Ptr, bn: (Ptr, Ptr), act: bool, res: Ptr, y: Ptr, rows: usize) -> Res {
+        let (rows_i, n_i, k_i, taps, act_i) = (rows as c_int, cout as c_int, cin as c_int, k as c_int, act as c_int);
+        let grid = ((cout / 64) as u32, rows.div_ceil(64) as u32);
+        self.api.launch2(self.f_conv, grid, 256, &mut args!(x, w, y, b, bn.0, bn.1, self.valid, res, rows_i, n_i, k_i, taps, act_i))
     }
 
     /// Runs the network over `rows` uploaded rows; result in self.out as [rows, 3].
     fn forward(&self, rows: usize) -> Res {
         let rows_i = rows as c_int;
         self.api.launch(self.f_gru, rows, 128, &mut args!(self.sig, self.core, self.res, self.valid, rows_i, self.gru, self.ec, self.er, self.x))?;
-        let [mut y, mut a, mut b, t, s] = self.buf;
-        self.conv(&self.conv1.0, self.x, y, rows)?;
-        self.affine(y, self.conv1.0.b, self.conv1.1.sc, self.conv1.1.of, rows, 64, true)?;
+        let full = |c: &DConv, bn: (Ptr, Ptr), act: bool, res: Ptr, x: Ptr, y: Ptr| self.conv(x, c.w, c.k, c.cin, c.cout, c.b, bn, act, res, y, rows);
+        let [mut y, mut a, mut b, t, mut s] = self.buf;
+        full(&self.conv1.0, (self.conv1.1.sc, self.conv1.1.of), true, 0, self.x, y)?;
         for (seps, (short, sbn)) in &self.blocks {
             let mut cur = y;
             for (i, (sp, bn)) in seps.iter().enumerate() {
-                let (rows_i, c_i, k_i) = (rows as c_int, sp.cin as c_int, sp.k as c_int);
+                let (c_i, k_i) = (sp.cin as c_int, sp.k as c_int);
                 self.api.launch(self.f_dw, rows * sp.cin, 256, &mut args!(cur, sp.dw, t, rows_i, c_i, k_i))?;
-                self.gemm(t, 0, sp.pw, a, rows, sp.cin, sp.cout, false)?;
-                self.affine(a, sp.b, bn.sc, bn.of, rows, sp.cout, i < 5)?;
+                self.conv(t, sp.pw, 1, sp.cin, sp.cout, sp.b, (bn.sc, bn.of), i < 5, 0, a, rows)?;
                 cur = a;
                 std::mem::swap(&mut a, &mut b);
             }
-            self.conv(short, y, s, rows)?;
-            self.affine(s, short.b, sbn.sc, sbn.of, rows, short.cout, false)?;
-            let (rows_i, c_i) = (rows as c_int, short.cout as c_int);
-            self.api.launch(self.f_res, rows * short.cout, 256, &mut args!(cur, s, self.valid, rows_i, c_i))?;
-            // cur (the block output) becomes y; the old y buffer is free for the next block's ping-pong
-            if cur == b {
-                b = y;
-            } else {
-                a = y;
-            }
-            y = cur;
+            // the block output, tanh(cur + shortcut(y)), goes to s and becomes y; the old y is the next block's s
+            full(short, (sbn.sc, sbn.of), false, cur, y, s)?;
+            std::mem::swap(&mut y, &mut s);
         }
-        self.conv(&self.conv2.0, y, a, rows)?;
-        self.affine(a, self.conv2.0.b, self.conv2.1.sc, self.conv2.1.of, rows, 256, true)?;
-        self.conv(&self.conv3.0, a, b, rows)?;
-        self.affine(b, self.conv3.0.b, self.conv3.1.sc, self.conv3.1.of, rows, 128, true)?;
-        self.conv(&self.conv4, b, a, rows)?;
-        self.affine(a, self.conv4.b, self.ones, self.zeros, rows, 64, false)?;
+        full(&self.conv2.0, (self.conv2.1.sc, self.conv2.1.of), true, 0, y, a)?;
+        full(&self.conv3.0, (self.conv3.1.sc, self.conv3.1.of), true, 0, a, b)?;
+        full(&self.conv4, (self.ones, self.zeros), false, 0, b, a)?;
         self.api.launch(self.f_dense, rows, 128, &mut args!(a, self.dense_w, self.dense_b, self.out, rows_i))
     }
 }

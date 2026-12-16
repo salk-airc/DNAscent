@@ -2,23 +2,22 @@
 //! batch layout as the CUDA device in gpu.rs; the kernels in src/kernels.wgsl port src/kernels.cu.
 
 use crate::cnn::{Model, RAWDEPTH};
-use crate::gpu::{Backend, Res, GAP, ROWS};
+use crate::gpu::{Backend, Res, ROWS};
 use std::collections::HashMap;
 
 const WGSL: &str = include_str!("kernels.wgsl");
-const KERNELS: [&str; 6] = ["gru_embed", "dwconv", "affine", "resadd", "dense_softmax", "sgemm"];
+const KERNELS: [&str; 4] = ["gru_embed", "dwconv", "dense_softmax", "conv"];
 const GRU: usize = 0;
 const DW: usize = 1;
-const AFF: usize = 2;
-const RESADD: usize = 3;
-const DENSE: usize = 4;
-const GEMM: usize = 5;
-/// Parameter slots per batch; a forward pass uses about 300.
-const SLOTS: usize = 1024;
-/// Activation buffers: x, five [ROWS, 256] work buffers, out.
+const DENSE: usize = 2;
+const CONV: usize = 3;
+/// Parameter slots per batch; a forward pass uses about 70.
+const SLOTS: usize = 256;
+/// Activation buffers: x, four [ROWS, 256] work buffers, out.
 const X: usize = 0;
-const OUT: usize = 6;
+const OUT: usize = 5;
 
+#[derive(Clone, Copy)]
 struct Conv {
     k: usize,
     cin: usize,
@@ -191,7 +190,7 @@ impl Device {
         queue.write_buffer(&weights, 0, bytes(&wv));
         let slot = (limits.min_uniform_buffer_offset_alignment as usize).max(32);
         let mut acts = vec![buffer(ROWS * 64 * 4, st)];
-        acts.extend((0..5).map(|_| buffer(ROWS * 256 * 4, st)));
+        acts.extend((0..4).map(|_| buffer(ROWS * 256 * 4, st)));
         acts.push(buffer(ROWS * 3 * 4, st | wgpu::BufferUsages::COPY_SRC));
         Ok(Device {
             name,
@@ -229,53 +228,41 @@ impl Device {
         self.list.push(Dispatch { kernel, src, dst, groups: (gx as u32, g.div_ceil(gx) as u32), p });
     }
 
-    /// Row-major y[GAP..rows-GAP] (+)= x[GAP+shift..] * w, x [rows, cin], w [cin, cout] at weight offset `w`.
-    fn gemm(&mut self, x: usize, shift: isize, w: u32, y: usize, rows: usize, cin: usize, cout: usize, accumulate: bool) {
-        let m = rows - 2 * GAP;
-        let a = ((GAP as isize + shift) * cin as isize) as u32;
-        let p = [a, w, (GAP * cout) as u32, m as u32, cout as u32, cin as u32, accumulate as u32, 0];
-        self.list.push(Dispatch { kernel: GEMM, src: x, dst: y, groups: ((cout / 64) as u32, m.div_ceil(64) as u32), p });
+    /// One dispatch: y [rows, cout] = the k-tap convolution of x [rows, cin] with the weights at `w`, then bias, batch norm
+    /// (sc, of) and tanh if act, on rows holding a position and 0 on gap rows. With res, y = tanh(y + that) instead: the
+    /// block's residual add, in place.
+    #[allow(clippy::too_many_arguments)]
+    fn conv(&mut self, x: usize, w: u32, k: usize, cin: usize, cout: usize, b: u32, bn: (u32, u32), act: bool, res: bool, y: usize, rows: usize) {
+        let f = k as u32 | (act as u32) << 8 | (res as u32) << 9;
+        let p = [b, w, bn.0, rows as u32, cout as u32, cin as u32, f, bn.1];
+        self.list.push(Dispatch { kernel: CONV, src: x, dst: y, groups: ((cout / 64) as u32, rows.div_ceil(64) as u32), p });
     }
 
-    fn conv(&mut self, c: (usize, usize, usize, u32), x: usize, y: usize, rows: usize) {
-        let (k, cin, cout, w) = c;
-        let pad = (k - 1) / 2;
-        for j in 0..k {
-            self.gemm(x, j as isize - pad as isize, w + (j * cin * cout) as u32, y, rows, cin, cout, j > 0);
-        }
+    fn full(&mut self, c: &Conv, bn: (u32, u32), act: bool, res: bool, x: usize, y: usize, rows: usize) {
+        self.conv(x, c.w, c.k, c.cin, c.cout, c.b, bn, act, res, y, rows);
     }
 
-    fn affine(&mut self, y: usize, b: u32, sc: u32, of: u32, rows: usize, c: usize, act: bool) {
-        // src is unused; any buffer other than y
-        let other = if y == OUT { X } else { OUT };
-        self.flat(AFF, other, y, rows * c, [b, sc, of, rows as u32, c as u32, 0, act as u32, 0]);
-    }
-
-    /// Records the network over `rows` rows; result in acts[OUT] as [rows, 3]. Buffer roles follow gpu.rs forward.
+    /// Records the network over `rows` rows; result in acts[OUT] as [rows, 3]. As gpu.rs forward, except that the block
+    /// output is added into the last separable layer's buffer in place (a kernel here binds one buffer to read).
     fn forward(&mut self, rows: usize) {
         let r = rows as u32;
         self.list.push(Dispatch { kernel: GRU, src: 1, dst: X, groups: (rows.div_ceil(128) as u32, 1), p: [0, self.gru, self.ec, r, 0, 0, 0, self.er] });
-        let (mut y, mut a, mut b, t, s) = (1, 2, 3, 4, 5);
-        let c1 = (self.conv1.0.k, self.conv1.0.cin, self.conv1.0.cout, self.conv1.0.w);
-        let (b1, sc1, of1) = (self.conv1.0.b, self.conv1.1.sc, self.conv1.1.of);
-        self.conv(c1, X, y, rows);
-        self.affine(y, b1, sc1, of1, rows, 64, true);
+        let (mut y, mut a, mut b, t) = (1, 2, 3, 4);
+        let (c1, bn1) = (self.conv1.0, (self.conv1.1.sc, self.conv1.1.of));
+        self.full(&c1, bn1, true, false, X, y, rows);
         for bi in 0..self.blocks.len() {
             let mut cur = y;
             for i in 0..self.blocks[bi].0.len() {
                 let (sp, bn) = &self.blocks[bi].0[i];
-                let (k, cin, cout, dw, pw, bb, sc, of) = (sp.k, sp.cin, sp.cout, sp.dw, sp.pw, sp.b, bn.sc, bn.of);
+                let (k, cin, cout, dw, pw, bb, bn) = (sp.k, sp.cin, sp.cout, sp.dw, sp.pw, sp.b, (bn.sc, bn.of));
                 self.flat(DW, cur, t, rows * cin, [0, dw, 0, r, cin as u32, k as u32, 0, 0]);
-                self.gemm(t, 0, pw, a, rows, cin, cout, false);
-                self.affine(a, bb, sc, of, rows, cout, i < 5);
+                self.conv(t, pw, 1, cin, cout, bb, bn, i < 5, false, a, rows);
                 cur = a;
                 std::mem::swap(&mut a, &mut b);
             }
-            let (short, sbn) = &self.blocks[bi].1;
-            let (sh, sb, ssc, sof, sc_out) = ((short.k, short.cin, short.cout, short.w), short.b, sbn.sc, sbn.of, short.cout);
-            self.conv(sh, y, s, rows);
-            self.affine(s, sb, ssc, sof, rows, sc_out, false);
-            self.flat(RESADD, s, cur, rows * sc_out, [0, 0, 0, r, sc_out as u32, 0, 0, 0]);
+            let (short, sbn) = (self.blocks[bi].1 .0, (self.blocks[bi].1 .1.sc, self.blocks[bi].1 .1.of));
+            self.full(&short, sbn, false, true, y, cur, rows);
+            // cur (the block output) becomes y; the old y buffer is free for the next block's ping-pong
             if cur == b {
                 b = y;
             } else {
@@ -283,18 +270,12 @@ impl Device {
             }
             y = cur;
         }
-        let c2 = (self.conv2.0.k, self.conv2.0.cin, self.conv2.0.cout, self.conv2.0.w);
-        let (b2, sc2, of2) = (self.conv2.0.b, self.conv2.1.sc, self.conv2.1.of);
-        self.conv(c2, y, a, rows);
-        self.affine(a, b2, sc2, of2, rows, 256, true);
-        let c3 = (self.conv3.0.k, self.conv3.0.cin, self.conv3.0.cout, self.conv3.0.w);
-        let (b3, sc3, of3) = (self.conv3.0.b, self.conv3.1.sc, self.conv3.1.of);
-        self.conv(c3, a, b, rows);
-        self.affine(b, b3, sc3, of3, rows, 128, true);
-        let c4 = (self.conv4.k, self.conv4.cin, self.conv4.cout, self.conv4.w);
-        let (b4, ones, zeros) = (self.conv4.b, self.ones, self.zeros);
-        self.conv(c4, b, a, rows);
-        self.affine(a, b4, ones, zeros, rows, 64, false);
+        let (c2, bn2) = (self.conv2.0, (self.conv2.1.sc, self.conv2.1.of));
+        self.full(&c2, bn2, true, false, y, a, rows);
+        let (c3, bn3) = (self.conv3.0, (self.conv3.1.sc, self.conv3.1.of));
+        self.full(&c3, bn3, true, false, a, b, rows);
+        let (c4, id) = (self.conv4, (self.ones, self.zeros));
+        self.full(&c4, id, false, false, b, a, rows);
         self.list.push(Dispatch { kernel: DENSE, src: a, dst: OUT, groups: (rows.div_ceil(128) as u32, 1), p: [0, self.dense_w, self.dense_b, r, 0, 0, 0, 0] });
     }
 
