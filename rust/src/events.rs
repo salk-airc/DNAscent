@@ -182,12 +182,17 @@ fn estimate_scaling_theil_sen(signals: &[f64], ranks: &[u32], s: PoreParameters,
     let mut intercepts: Vec<f64> = (0..x.len()).map(|i| y[i] - slope_median * x[i]).collect();
     let mid = intercepts.len() / 2;
     let intercept_median = sorted_nth_f64(&mut intercepts, mid);
-    if slope_median == 0.0 {
-        return PoreParameters { shift: -1.0, scale: -1.0, events_per_base: 0.0 };
+    let fail = PoreParameters { shift: -1.0, scale: -1.0, events_per_base: 0.0 };
+    if slope_median == 0.0 || !slope_median.is_finite() || !intercept_median.is_finite() {
+        return fail;
     }
     let scale_corr = 1.0 / slope_median;
     let shift_corr = -intercept_median / slope_median;
-    PoreParameters { shift: s.shift + shift_corr * s.scale, scale: s.scale * scale_corr, events_per_base: 0.0 }
+    let (shift, scale) = (s.shift + shift_corr * s.scale, s.scale * scale_corr);
+    if !shift.is_finite() || !scale.is_finite() || scale == 0.0 {
+        return fail;
+    }
+    PoreParameters { shift, scale, events_per_base: 0.0 }
 }
 
 thread_local! {
@@ -398,6 +403,10 @@ fn linear_regression(x: &[f64], y: &[f64]) -> (f64, f64) {
 pub fn normalise_events(r: &mut Read, use_fit_pore_model: bool) {
     let cfg = config();
     let model = if use_fit_pore_model { &cfg.unlabelled_model } else { &cfg.pore_model };
+    if r.raw.is_empty() {
+        r.event_alignment.clear();
+        return;
+    }
     let et = detect_events(&r.raw);
     let raw_len = r.raw.len();
     r.events.reserve(et.len());
@@ -420,7 +429,8 @@ pub fn normalise_events(r: &mut Read, use_fit_pore_model: bool) {
     r.scalings = estimate_scaling_quantiles(&event_means, &ranks_ref, model);
     let (sig, ranks) = adaptive_banded_simple_event_align(r, &ranks_query, &ranks_ref, model);
     r.scalings = estimate_scaling_theil_sen(&sig, &ranks, r.scalings, model);
-    if r.scalings.shift == -1.0 {
+    let sc = r.scalings;
+    if sc.shift == -1.0 || !sc.shift.is_finite() || !sc.scale.is_finite() || sc.scale == 0.0 {
         r.event_alignment.clear();
     }
     r.scalings.events_per_base = et.len() as f64 / (r.basecall.len() - k) as f64;
@@ -437,6 +447,16 @@ fn estimate_scaling_quantiles(signal_means: &[f64], ranks: &[u32], model: &PoreM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A flat signal gives infinite or nan Theil-Sen slopes; the fit fails instead of returning nan or zero scalings.
+    #[test]
+    fn theil_sen_fails_on_flat_signal() {
+        let model = &config().pore_model;
+        let ranks: Vec<u32> = (0..200).collect();
+        let s = PoreParameters { shift: 0.0, scale: 1.0, events_per_base: 0.0 };
+        let p = estimate_scaling_theil_sen(&[80.0; 200], &ranks, s, model);
+        assert_eq!((p.shift, p.scale), (-1.0, -1.0));
+    }
 
     /// The split emission gives log_probability_match's bits for every k-mer of both pore models over a range of events.
     #[test]

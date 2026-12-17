@@ -256,14 +256,29 @@ impl Read {
 /// Dorado signal slicing (ns/ts tags, plus sp for split reads), as in pod5_getSignal/fast5_getSignal.
 pub fn trim_dorado(r: &mut Read) {
     if r.signal_length > 0 {
-        let (start, end) = if r.read_id != r.read_id_fetch {
+        let split = r.read_id != r.read_id_fetch;
+        let (start, end) = if split {
             (r.signal_start_coord + r.signal_trim, r.signal_start_coord + r.signal_length)
         } else {
             (r.signal_trim, r.signal_length)
         };
-        let (start, end) = (start as i32 as usize, end as i32 as usize);
-        let s = start.min(r.raw.len());
-        r.raw.drain(..s);
-        r.raw.truncate(end.wrapping_sub(start));
+        if start < 0 || start as usize >= r.raw.len() || end as usize > r.raw.len() || end <= start {
+            // split tags (sp/ns/ts) inconsistent with the parent signal would slice the wrong samples
+            let tags = if split { format!("sp={}, ", r.signal_start_coord) } else { String::new() };
+            eprintln!(
+                "Warning: {}signal bounds out of range for readID {} ({tags}ns={}, ts={}, {}signal length={}). Skipping read.",
+                if split { "split-read " } else { "" },
+                r.read_id,
+                r.signal_length,
+                r.signal_trim,
+                if split { "parent " } else { "" },
+                r.raw.len()
+            );
+            r.raw.clear();
+            r.qc_passed = false;
+            return;
+        }
+        r.raw.drain(..start as usize);
+        r.raw.truncate((end - start) as usize);
     }
 }
