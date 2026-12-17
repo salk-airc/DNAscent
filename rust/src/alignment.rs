@@ -530,6 +530,13 @@ pub fn eventalign(r: &mut Read, total_window: usize, emit_text: bool) {
                 ev_idx += 1;
             }
         }
+        // a path that doesn't emit each collected event once (e.g. from nan emissions) would index past evs
+        if ev_idx != evs.len() {
+            r.qc_passed = false;
+            r.reference_seq = refseq;
+            r.hr_eventalign_out = out;
+            return;
+        }
 
         ev_idx = 0;
         for &(pos, lab) in labels {
@@ -597,7 +604,8 @@ pub fn eventalign(r: &mut Read, total_window: usize, emit_text: bool) {
     }
     r.reference_seq = refseq;
     r.hr_eventalign_out = out;
-    r.qc_passed = true;
+    // a short read can have every window skipped and no aligned positions, which run_cnn can't take
+    r.qc_passed = r.ref_coord_to_ap.len() > 0;
 }
 
 fn push_line(out: &mut String, coord: u32, kmer_ref: &[u8], scaled: f64, kmer_strand: &[u8], level: f64) {
