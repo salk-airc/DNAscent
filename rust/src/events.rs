@@ -204,6 +204,34 @@ const FROM_D: u8 = 0;
 const FROM_U: u8 = 1;
 const FROM_L: u8 = 2;
 
+/// Fills one band of the banded alignment: cell i takes the best of a step from `diag[i]`, a stay from `up[i]` and a
+/// skip from `left[i]`, for the event with rescaled mean `x[i]` against the k-mer with (`mu[i]`, `sigma[i]`) and
+/// `k0[i]` = log(1 / sqrt(2 pi)) - eln(sigma). Cells of a band do not depend on each other, and every input is a plain
+/// slice, so the compiler turns the loop into SIMD. The arithmetic is log_emission's and the scalar loop's, operation
+/// for operation, so scores and trace are bit-identical to filling one cell at a time.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn fill_band(out: &mut [f32], trace: &mut [u8], diag: &[f32], up: &[f32], left: &[f32], x: &[f64], mu: &[f64], sigma: &[f64], k0: &[f64], lp: (f64, f64, f64)) {
+    let n = out.len();
+    let (trace, diag, up, left, x, mu, sigma, k0) = (&mut trace[..n], &diag[..n], &up[..n], &left[..n], &x[..n], &mu[..n], &sigma[..n], &k0[..n]);
+    let (lp_step, lp_stay, lp_skip) = lp;
+    for i in 0..n {
+        let a = ((x[i] - mu[i]) / sigma[i]) as f32;
+        let lp_em = (k0[i] + (-0.5f32 * a * a) as f64) as f32;
+        let score_d = ((diag[i] as f64 + lp_step) + lp_em as f64) as f32;
+        let score_u = ((up[i] as f64 + lp_stay) + lp_em as f64) as f32;
+        let score_l = (left[i] as f64 + lp_skip) as f32;
+        let mut max_score = score_d;
+        let mut from = FROM_D;
+        max_score = if score_u > max_score { score_u } else { max_score };
+        from = if max_score == score_u { FROM_U } else { from };
+        max_score = if score_l > max_score { score_l } else { max_score };
+        from = if max_score == score_l { FROM_L } else { from };
+        out[i] = max_score;
+        trace[i] = from;
+    }
+}
+
 /// Adapted from nanopolish (MIT). Returns (cleaned signal means, cleaned reference k-mer ranks).
 fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_ref: &[u32], model: &PoreModel) -> (Vec<f64>, Vec<u32>) {
     let cfg = config();
@@ -223,9 +251,11 @@ fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_r
     let n_bands = n_rows + n_cols;
     let bw = bandwidth as usize;
     // Scores are needed only for the two bands before the one being filled, so three rows are kept and reused in turn
-    // (band b lives in row b % 3). The scan for the best end point reads one more cell per event, the one against the
+    // (`cur` is the band being filled, `prev1` and `prev2` the two before it). The scan for the best end point reads one more cell per event, the one against the
     // last k-mer; `last_kmer` keeps those. The trace and the band corners are needed whole, in memory kept per thread.
-    let mut bands = vec![f32::NEG_INFINITY; 3 * bw];
+    // A row holds its band's cell `off` at index off + 1, between two cells that stay -inf: a neighbour one place outside
+    // the band then reads -inf, as a cell outside its band must, without a range check.
+    let (mut cur, mut prev1, mut prev2) = (vec![f32::NEG_INFINITY; bw + 2], vec![f32::NEG_INFINITY; bw + 2], vec![f32::NEG_INFINITY; bw + 2]);
     let mut last_kmer = vec![f32::NEG_INFINITY; n_events];
     let (mut trace, mut ll) = BAND_SCRATCH.with(|c| c.take());
     trace.clear();
@@ -237,9 +267,9 @@ fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_r
     ll[1] = (ll[0].0 + 1, ll[0].1);
     let valid = |o: i64| o >= 0 && o < bandwidth;
     let start_off = -1 - ll[0].1;
-    bands[start_off as usize] = 0.0;
+    prev2[start_off as usize + 1] = 0.0;
     let first_trim = ll[1].0;
-    bands[bw + first_trim as usize] = lp_trim as f32;
+    prev1[first_trim as usize + 1] = lp_trim as f32;
     trace[bw + first_trim as usize] = FROM_U;
 
     let shift = r.scalings.shift;
@@ -256,6 +286,12 @@ fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_r
         Vec::new()
     };
     let c0 = log_inv_sqrt_2pi();
+    // The same terms as one slice each, for fill_band. Along a band the event index falls as the k-mer index rises, so
+    // the event means are kept reversed: both then run forwards.
+    let xs_rev: Vec<f64> = xs.iter().rev().copied().collect();
+    let mus: Vec<f64> = kmers.iter().map(|k| k.0).collect();
+    let sigmas: Vec<f64> = kmers.iter().map(|k| k.1).collect();
+    let k0s: Vec<f64> = kmers.iter().map(|k| c0 as f64 - k.2).collect();
     let emission = |ei: usize, ki: usize| -> f32 {
         if precomputed {
             let (mu, sigma, ln_sigma) = kmers[ki];
@@ -266,20 +302,17 @@ fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_r
     };
 
     for b in 2..n_bands {
-        let (row, row1, row2) = ((b % 3) * bw, ((b - 1) % 3) * bw, ((b - 2) % 3) * bw);
-        bands[row..row + bw].fill(f32::NEG_INFINITY);
-        let lls = bands[row1];
-        let urs = bands[row1 + bw - 1];
+        cur.fill(f32::NEG_INFINITY);
+        let lls = prev1[1];
+        let urs = prev1[bw];
         let right = if lls == f32::NEG_INFINITY && urs == f32::NEG_INFINITY { b % 2 == 1 } else { lls < urs };
         ll[b] = if right { (ll[b - 1].0, ll[b - 1].1 + 1) } else { (ll[b - 1].0 + 1, ll[b - 1].1) };
         let trim_off = -1 - ll[b].1;
         if valid(trim_off) {
             let event_idx = (ll[b].0 - trim_off) as u32; // unsigned in the C++
             if (event_idx as usize) < n_events {
-                bands[row + trim_off as usize] = (lp_trim * (event_idx as f64 + 1.0)) as f32;
+                cur[trim_off as usize + 1] = (lp_trim * (event_idx as f64 + 1.0)) as f32;
                 trace[b * bw + trim_off as usize] = FROM_U;
-            } else {
-                bands[row + trim_off as usize] = f32::NEG_INFINITY;
             }
         }
         let kmer_min = -ll[b].1;
@@ -289,31 +322,42 @@ fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_r
         let min_off = kmer_min.max(event_min).max(0);
         let max_off = kmer_max.min(event_max).min(bandwidth);
         let (p1, p2) = (ll[b - 1], ll[b - 2]);
-        for off in min_off..max_off {
-            let ei = ll[b].0 - off;
-            let ki = ll[b].1 + off;
-            let off_up = p1.0 - (ei - 1);
-            let off_left = (ki - 1) - p1.1;
-            let off_diag = (ki - 1) - p2.1;
-            let up = if valid(off_up) { bands[row1 + off_up as usize] } else { f32::NEG_INFINITY };
-            let left = if valid(off_left) { bands[row1 + off_left as usize] } else { f32::NEG_INFINITY };
-            let diag = if valid(off_diag) { bands[row2 + off_diag as usize] } else { f32::NEG_INFINITY };
-            let lp_em = emission(ei as usize, ki as usize);
-            let score_d = ((diag as f64 + lp_step) + lp_em as f64) as f32;
-            let score_u = ((up as f64 + lp_stay) + lp_em as f64) as f32;
-            let score_l = (left as f64 + lp_skip) as f32;
-            let mut max_score = score_d;
-            let mut from = FROM_D;
-            max_score = if score_u > max_score { score_u } else { max_score };
-            from = if max_score == score_u { FROM_U } else { from };
-            max_score = if score_l > max_score { score_l } else { max_score };
-            from = if max_score == score_l { FROM_L } else { from };
-            bands[row + off as usize] = max_score;
-            if ki == n_kmers as i64 - 1 {
-                last_kmer[ei as usize] = max_score;
+        if min_off < max_off {
+            // Cell `off` is event ll[b].0 - off against k-mer ll[b].1 + off. Its up, left and diagonal neighbours sit at
+            // `off` plus a shift of -1, 0 or 1 in the bands before, because a band moves one place right or down.
+            let (lo, n) = (min_off as usize, (max_off - min_off) as usize);
+            let at = |shift: i64| (min_off + shift + 1) as usize;
+            let (up, left, diag) = (at(p1.0 - ll[b].0 + 1), at(ll[b].1 - 1 - p1.1), at(ll[b].1 - 1 - p2.1));
+            let ki = (ll[b].1 + min_off) as usize;
+            let tr = &mut trace[b * bw + lo..b * bw + lo + n];
+            if precomputed {
+                let xi = (n_events as i64 - 1 - ll[b].0 + min_off) as usize;
+                let lp = (lp_step, lp_stay, lp_skip);
+                fill_band(&mut cur[lo + 1..lo + 1 + n], tr, &prev2[diag..], &prev1[up..], &prev1[left..], &xs_rev[xi..], &mus[ki..], &sigmas[ki..], &k0s[ki..], lp);
+            } else {
+                for i in 0..n {
+                    let lp_em = emission((ll[b].0 - min_off) as usize - i, ki + i);
+                    let score_d = ((prev2[diag + i] as f64 + lp_step) + lp_em as f64) as f32;
+                    let score_u = ((prev1[up + i] as f64 + lp_stay) + lp_em as f64) as f32;
+                    let score_l = (prev1[left + i] as f64 + lp_skip) as f32;
+                    let mut max_score = score_d;
+                    let mut from = FROM_D;
+                    max_score = if score_u > max_score { score_u } else { max_score };
+                    from = if max_score == score_u { FROM_U } else { from };
+                    max_score = if score_l > max_score { score_l } else { max_score };
+                    from = if max_score == score_l { FROM_L } else { from };
+                    cur[lo + 1 + i] = max_score;
+                    tr[i] = from;
+                }
             }
-            trace[b * bw + off as usize] = from;
+            // the cell against the last k-mer, if this band has one
+            let off_last = n_kmers as i64 - 1 - ll[b].1;
+            if off_last >= min_off && off_last < max_off {
+                last_kmer[(ll[b].0 - off_last) as usize] = cur[off_last as usize + 1];
+            }
         }
+        std::mem::swap(&mut prev2, &mut prev1);
+        std::mem::swap(&mut prev1, &mut cur);
     }
 
     let mut sum_emission = 0.0f64;
@@ -484,6 +528,48 @@ mod tests {
                 let got = log_emission((mean - shift) / scale, mu, sigma, crate::probability::eln(sigma), c0);
                 assert_eq!(got.to_bits(), want.to_bits());
             }
+        }
+    }
+
+    /// fill_band gives the bits of filling each cell on its own with log_emission, for finite and -inf neighbours.
+    #[test]
+    fn fill_band_matches_cell_by_cell() {
+        let c0 = log_inv_sqrt_2pi();
+        let mut x: u64 = 88172645463325252;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let n = 1003;
+        let mut score = |_| if rnd() % 8 == 0 { f32::NEG_INFINITY } else { -((rnd() % 100_000) as f32) / 100.0 };
+        let (diag, up, left): (Vec<f32>, Vec<f32>, Vec<f32>) = ((0..n).map(&mut score).collect(), (0..n).map(&mut score).collect(), (0..n).map(&mut score).collect());
+        let mut val = |lo: f64, span: u64| -> Vec<f64> { (0..n).map(|_| lo + (rnd() % span) as f64 / 1000.0).collect() };
+        let (xs, mu, sigma) = (val(0.0, 250_000), val(50.0, 100_000), val(0.5, 4_500));
+        let k0: Vec<f64> = sigma.iter().map(|&s| c0 as f64 - crate::probability::eln(s)).collect();
+        let (lp_step, lp_stay, lp_skip) = ((0.5f64).ln(), (0.3f64).ln(), (1e-30f64).ln());
+        let (mut out, mut trace) = (vec![0f32; n], vec![9u8; n]);
+        fill_band(&mut out, &mut trace, &diag, &up, &left, &xs, &mu, &sigma, &k0, (lp_step, lp_stay, lp_skip));
+        for i in 0..n {
+            let lp_em = log_emission(xs[i], mu[i], sigma[i], crate::probability::eln(sigma[i]), c0);
+            let d = ((diag[i] as f64 + lp_step) + lp_em as f64) as f32;
+            let u = ((up[i] as f64 + lp_stay) + lp_em as f64) as f32;
+            let l = (left[i] as f64 + lp_skip) as f32;
+            let (mut best, mut from) = (d, FROM_D);
+            if u > best {
+                best = u;
+            }
+            if best == u {
+                from = FROM_U;
+            }
+            if l > best {
+                best = l;
+            }
+            if best == l {
+                from = FROM_L;
+            }
+            assert_eq!((out[i].to_bits(), trace[i]), (best.to_bits(), from), "cell {i}");
         }
     }
 }
