@@ -2,7 +2,7 @@
 //! Open readers are cached per thread, so a pod5 file is opened once per worker instead of once per read.
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float32Type, Int16Type, UInt32Type, UInt64Type};
+use arrow_array::types::{Float32Type, UInt64Type};
 use arrow_array::{Array, RecordBatch};
 use arrow_ipc::reader::FileReader;
 use arrow_schema::DataType;
@@ -122,40 +122,178 @@ fn open_table(path: &str, (base, len): (u64, u64)) -> FileReader<SubFile> {
     FileReader::try_new(SubFile { f, base, len, pos: 0 }, None).unwrap_or_else(|e| bad_pod5(path, &e.to_string()))
 }
 
-/// Row count of the first record batch, from the Arrow footer and its message header only. As in
-/// libpod5, every signal batch but the last has this many rows. Reading every batch's header
-/// instead made the kernel read ahead through the whole file, minutes per file on NFS.
-fn first_batch_rows(path: &str, (base, len): (u64, u64)) -> u64 {
-    let mut f = SubFile { f: File::open(path).unwrap(), base, len, pos: 0 };
-    let mut t = [0u8; 10];
-    f.seek(SeekFrom::End(-10)).unwrap();
-    f.read_exact(&mut t).unwrap();
-    let flen = arrow_ipc::reader::read_footer_length(t).unwrap_or_else(|e| bad_pod5(path, &e.to_string()));
-    let mut fb = vec![0u8; flen];
-    f.seek(SeekFrom::End(-10 - flen as i64)).unwrap();
-    f.read_exact(&mut fb).unwrap();
-    let footer = arrow_ipc::root_as_footer(&fb).unwrap_or_else(|e| bad_pod5(path, &e.to_string()));
-    let blocks = footer.recordBatches().map(|b| b.iter().copied().collect::<Vec<_>>()).unwrap_or_default();
-    blocks
-        .first()
-        .map(|b| {
-            let mut meta = vec![0u8; b.metaDataLength() as usize];
-            f.seek(SeekFrom::Start(b.offset() as u64)).unwrap();
-            f.read_exact(&mut meta).unwrap();
-            let start = if meta[..4] == [0xff; 4] { 8 } else { 4 };
-            let msg = arrow_ipc::root_as_message(&meta[start..]).unwrap_or_else(|e| bad_pod5(path, &e.to_string()));
-            msg.header_as_record_batch().map(|r| r.length() as u64).unwrap_or(0)
-        })
-        .unwrap_or(0)
+/// One signal batch's row index: where each row's bytes sit in the file, without the signal itself.
+struct SignalBatch {
+    rows: usize,
+    /// Arrow offsets of the signal column, rows + 1 of them: bytes for VBZ, samples for raw int16.
+    offsets: Vec<i64>,
+    /// Sample count per row (VBZ only).
+    samples: Vec<u32>,
+    /// File position and length in bytes of the signal column's data.
+    data: (u64, u64),
+}
+
+/// The signal table, read by byte range. A read's signal is a few rows of a batch that holds megabytes, so loading
+/// whole batches (as arrow's FileReader does) read about 100 times more than detect uses when reads come in genome
+/// order. libpod5 gets the same effect by memory-mapping the file.
+struct SignalTable {
+    f: File,
+    /// (file position of the batch's message, message length), from the Arrow footer.
+    blocks: Vec<(u64, usize)>,
+    /// Positions of the signal offsets, signal data and samples buffers in a batch's buffer list.
+    bufs: (usize, usize, usize),
+    vbz: bool,
+    /// Rows in batch 0. As in libpod5, every batch but the last has this many.
+    batch_rows: u64,
+    index: Vec<Option<Rc<SignalBatch>>>,
+}
+
+fn read_at(f: &mut File, pos: u64, len: usize, path: &str) -> Vec<u8> {
+    let mut v = vec![0u8; len];
+    f.seek(SeekFrom::Start(pos)).and_then(|_| f.read_exact(&mut v)).unwrap_or_else(|e| bad_pod5(path, &e.to_string()));
+    v
+}
+
+impl SignalTable {
+    fn open(path: &str, (base, len): (u64, u64)) -> SignalTable {
+        let mut f = File::open(path).unwrap_or_else(|e| bad_pod5(path, &e.to_string()));
+        if len < 10 {
+            bad_pod5(path, "signal table too small");
+        }
+        let t: [u8; 10] = read_at(&mut f, base + len - 10, 10, path).try_into().unwrap();
+        let flen = arrow_ipc::reader::read_footer_length(t).unwrap_or_else(|e| bad_pod5(path, &e.to_string()));
+        if flen as u64 + 10 > len {
+            bad_pod5(path, "bad signal table footer");
+        }
+        let fb = read_at(&mut f, base + len - 10 - flen as u64, flen, path);
+        let footer = arrow_ipc::root_as_footer(&fb).unwrap_or_else(|e| bad_pod5(path, &e.to_string()));
+        let blocks: Vec<(u64, usize)> =
+            footer.recordBatches().map(|b| b.iter().map(|b| (base + b.offset() as u64, b.metaDataLength() as usize)).collect()).unwrap_or_default();
+        let schema = footer.schema().unwrap_or_else(|| bad_pod5(path, "signal table has no schema"));
+        let schema = arrow_ipc::convert::try_fb_to_schema(schema).unwrap_or_else(|e| bad_pod5(path, &e.to_string()));
+        // Arrow lists each column's buffers in order: validity, then offsets for variable-size types, then data.
+        let (mut n, mut sig, mut samples) = (0usize, None, None);
+        for fld in schema.fields() {
+            let own = match fld.data_type() {
+                DataType::LargeBinary => 3,
+                DataType::LargeList(c) if c.data_type() == &DataType::Int16 => 4,
+                DataType::FixedSizeBinary(_) => 2,
+                t if t.is_primitive() => 2,
+                t => bad_pod5(path, &format!("unsupported signal table column type {t}")),
+            };
+            match (fld.name().as_str(), fld.data_type()) {
+                ("signal", DataType::LargeBinary) => sig = Some((n + 1, n + 2, true)),
+                ("signal", DataType::LargeList(_)) => sig = Some((n + 1, n + 3, false)),
+                ("signal", t) => bad_pod5(path, &format!("unsupported signal type {t}")),
+                ("samples", DataType::UInt32) => samples = Some(n + 1),
+                _ => {}
+            }
+            n += own;
+        }
+        let (offs, data, vbz) = sig.unwrap_or_else(|| bad_pod5(path, "missing column signal"));
+        let samples = match samples {
+            Some(s) => s,
+            None if vbz => bad_pod5(path, "missing column samples"),
+            None => 0,
+        };
+        let mut t = SignalTable { f, index: vec![None; blocks.len()], blocks, bufs: (offs, data, samples), vbz, batch_rows: 0 };
+        if !t.blocks.is_empty() {
+            t.batch_rows = t.batch(0, path).rows as u64;
+        }
+        t
+    }
+
+    fn batch(&mut self, i: usize, path: &str) -> Rc<SignalBatch> {
+        if let Some(b) = &self.index[i] {
+            return b.clone();
+        }
+        let (pos, mlen) = self.blocks[i];
+        let meta = read_at(&mut self.f, pos, mlen, path);
+        if meta.len() < 8 {
+            bad_pod5(path, "bad signal batch header");
+        }
+        let start = if meta[..4] == [0xff; 4] { 8 } else { 4 };
+        let msg = arrow_ipc::root_as_message(&meta[start..]).unwrap_or_else(|e| bad_pod5(path, &e.to_string()));
+        let rb = msg.header_as_record_batch().unwrap_or_else(|| bad_pod5(path, "signal batch is not a record batch"));
+        if rb.compression().is_some() {
+            bad_pod5(path, "compressed Arrow buffers are not supported");
+        }
+        let bufs = rb.buffers().unwrap_or_else(|| bad_pod5(path, "signal batch has no buffers"));
+        let body = pos + mlen as u64;
+        let buf = |k: usize| -> (u64, u64) {
+            if k >= bufs.len() {
+                bad_pod5(path, "signal batch has too few buffers");
+            }
+            let b = bufs.get(k);
+            (body + b.offset() as u64, b.length() as u64)
+        };
+        let rows = rb.length() as usize;
+        let (op, ol) = buf(self.bufs.0);
+        if (ol as usize) < (rows + 1) * 8 {
+            bad_pod5(path, "signal offsets too short");
+        }
+        let offsets: Vec<i64> = read_at(&mut self.f, op, (rows + 1) * 8, path).chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect();
+        let samples: Vec<u32> = if self.vbz {
+            let (sp, sl) = buf(self.bufs.2);
+            if (sl as usize) < rows * 4 {
+                bad_pod5(path, "signal sample counts too short");
+            }
+            read_at(&mut self.f, sp, rows * 4, path).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+        } else {
+            Vec::new()
+        };
+        let b = Rc::new(SignalBatch { rows, offsets, samples, data: buf(self.bufs.1) });
+        self.index[i] = Some(b.clone());
+        b
+    }
+
+    /// Appends the samples of signal rows `rows` (table-wide row numbers) to `out`. Neighbouring rows of one batch, as a
+    /// read's chunks are, come from a single file read.
+    fn read_rows(&mut self, rows: &[u64], out: &mut Vec<i16>, path: &str) {
+        if self.batch_rows == 0 && !rows.is_empty() {
+            bad_pod5(path, "no signal rows");
+        }
+        let mut i = 0;
+        while i < rows.len() {
+            let bi = (rows[i] / self.batch_rows) as usize;
+            if bi >= self.blocks.len() {
+                bad_pod5(path, "signal row out of range");
+            }
+            let mut j = i + 1;
+            while j < rows.len() && rows[j] == rows[j - 1] + 1 && (rows[j] / self.batch_rows) as usize == bi {
+                j += 1;
+            }
+            let b = self.batch(bi, path);
+            let first = (rows[i] % self.batch_rows) as usize;
+            let last = first + (j - i) - 1;
+            if last >= b.rows {
+                bad_pod5(path, "signal row out of range");
+            }
+            // bytes per offset unit
+            let w: i64 = if self.vbz { 1 } else { 2 };
+            let (lo, hi) = (b.offsets[first], b.offsets[last + 1]);
+            if lo < 0 || hi < lo || (hi * w) as u64 > b.data.1 || b.offsets[first..=last + 1].windows(2).any(|p| p[1] < p[0]) {
+                bad_pod5(path, "bad signal offsets");
+            }
+            let bytes = read_at(&mut self.f, b.data.0 + (lo * w) as u64, ((hi - lo) * w) as usize, path);
+            for l in first..=last {
+                let chunk = &bytes[((b.offsets[l] - lo) * w) as usize..((b.offsets[l + 1] - lo) * w) as usize];
+                if self.vbz {
+                    vbz_decode(chunk, b.samples[l] as usize, out, path);
+                } else {
+                    out.extend(chunk.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])));
+                }
+            }
+            i = j;
+        }
+    }
 }
 
 pub struct Pod5 {
     path: String,
     reads: FileReader<SubFile>,
-    signal: FileReader<SubFile>,
-    signal_batch_rows: u64,
+    signal: SignalTable,
     reads_cache: Option<(usize, RecordBatch)>,
-    signal_cache: Option<(usize, RecordBatch)>,
 }
 
 fn column<'a>(b: &'a RecordBatch, name: &str, path: &str) -> &'a dyn Array {
@@ -169,10 +307,8 @@ impl Pod5 {
         Pod5 {
             path: path.to_string(),
             reads: open_table(path, rt),
-            signal: open_table(path, st),
-            signal_batch_rows: first_batch_rows(path, st),
+            signal: SignalTable::open(path, st),
             reads_cache: None,
-            signal_cache: None,
         }
     }
 
@@ -189,15 +325,6 @@ impl Pod5 {
             self.reads_cache = Some((i, b));
         }
         &self.reads_cache.as_ref().unwrap().1
-    }
-
-    fn signal_batch(&mut self, i: usize) -> &RecordBatch {
-        if self.signal_cache.as_ref().map(|c| c.0) != Some(i) {
-            self.signal.set_index(i).unwrap();
-            let b = self.signal.next().unwrap().unwrap_or_else(|e| bad_pod5(&self.path, &e.to_string()));
-            self.signal_cache = Some((i, b));
-        }
-        &self.signal_cache.as_ref().unwrap().1
     }
 
     /// "readID\tbatch\trow" for every read, like pod5_extract_readIDs.
@@ -226,31 +353,7 @@ impl Pod5 {
         let scale = column(b, "calibration_scale", &path).as_primitive::<Float32Type>().value(row);
         let rows: Vec<u64> = column(b, "signal", &path).as_list::<i32>().value(row).as_primitive::<UInt64Type>().values().to_vec();
         let mut samples: Vec<i16> = Vec::new();
-        for r in rows {
-            if self.signal_batch_rows == 0 {
-                bad_pod5(&path, "no signal rows");
-            }
-            let bi = (r / self.signal_batch_rows) as usize;
-            let local = (r % self.signal_batch_rows) as usize;
-            if bi >= self.signal.num_batches() {
-                bad_pod5(&path, "signal row out of range");
-            }
-            let sb = self.signal_batch(bi);
-            if local >= sb.num_rows() {
-                bad_pod5(&path, "signal row out of range");
-            }
-            let sig = column(sb, "signal", &path);
-            match sig.data_type() {
-                DataType::LargeBinary => {
-                    let n = column(sb, "samples", &path).as_primitive::<UInt32Type>().value(local) as usize;
-                    vbz_decode(sig.as_binary::<i64>().value(local), n, &mut samples, &path);
-                }
-                DataType::LargeList(_) => {
-                    samples.extend_from_slice(sig.as_list::<i64>().value(local).as_primitive::<Int16Type>().values());
-                }
-                t => bad_pod5(&path, &format!("unsupported signal type {t}")),
-            }
-        }
+        self.signal.read_rows(&rows, &mut samples, &path);
         samples.iter().map(|&s| ((s as f32 + off) * scale) as f64).collect()
     }
 }
