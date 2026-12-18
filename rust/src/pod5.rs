@@ -122,8 +122,10 @@ fn open_table(path: &str, (base, len): (u64, u64)) -> FileReader<SubFile> {
     FileReader::try_new(SubFile { f, base, len, pos: 0 }, None).unwrap_or_else(|e| bad_pod5(path, &e.to_string()))
 }
 
-/// Row count of every record batch, read from the Arrow footer and message headers only.
-fn batch_lengths(path: &str, (base, len): (u64, u64)) -> Vec<u64> {
+/// Row count of the first record batch, from the Arrow footer and its message header only. As in
+/// libpod5, every signal batch but the last has this many rows. Reading every batch's header
+/// instead made the kernel read ahead through the whole file, minutes per file on NFS.
+fn first_batch_rows(path: &str, (base, len): (u64, u64)) -> u64 {
     let mut f = SubFile { f: File::open(path).unwrap(), base, len, pos: 0 };
     let mut t = [0u8; 10];
     f.seek(SeekFrom::End(-10)).unwrap();
@@ -135,7 +137,7 @@ fn batch_lengths(path: &str, (base, len): (u64, u64)) -> Vec<u64> {
     let footer = arrow_ipc::root_as_footer(&fb).unwrap_or_else(|e| bad_pod5(path, &e.to_string()));
     let blocks = footer.recordBatches().map(|b| b.iter().copied().collect::<Vec<_>>()).unwrap_or_default();
     blocks
-        .iter()
+        .first()
         .map(|b| {
             let mut meta = vec![0u8; b.metaDataLength() as usize];
             f.seek(SeekFrom::Start(b.offset() as u64)).unwrap();
@@ -144,14 +146,14 @@ fn batch_lengths(path: &str, (base, len): (u64, u64)) -> Vec<u64> {
             let msg = arrow_ipc::root_as_message(&meta[start..]).unwrap_or_else(|e| bad_pod5(path, &e.to_string()));
             msg.header_as_record_batch().map(|r| r.length() as u64).unwrap_or(0)
         })
-        .collect()
+        .unwrap_or(0)
 }
 
 pub struct Pod5 {
     path: String,
     reads: FileReader<SubFile>,
     signal: FileReader<SubFile>,
-    signal_starts: Vec<u64>,
+    signal_batch_rows: u64,
     reads_cache: Option<(usize, RecordBatch)>,
     signal_cache: Option<(usize, RecordBatch)>,
 }
@@ -164,15 +166,11 @@ impl Pod5 {
     pub fn open(path: &str) -> Pod5 {
         let mut f = File::open(path).unwrap_or_else(|e| bad_pod5(path, &e.to_string()));
         let [rt, st] = embedded_tables(&mut f, path);
-        let mut signal_starts = vec![0u64];
-        for l in batch_lengths(path, st) {
-            signal_starts.push(signal_starts.last().unwrap() + l);
-        }
         Pod5 {
             path: path.to_string(),
             reads: open_table(path, rt),
             signal: open_table(path, st),
-            signal_starts,
+            signal_batch_rows: first_batch_rows(path, st),
             reads_cache: None,
             signal_cache: None,
         }
@@ -229,9 +227,18 @@ impl Pod5 {
         let rows: Vec<u64> = column(b, "signal", &path).as_list::<i32>().value(row).as_primitive::<UInt64Type>().values().to_vec();
         let mut samples: Vec<i16> = Vec::new();
         for r in rows {
-            let bi = self.signal_starts.partition_point(|&s| s <= r) - 1;
-            let local = (r - self.signal_starts[bi]) as usize;
+            if self.signal_batch_rows == 0 {
+                bad_pod5(&path, "no signal rows");
+            }
+            let bi = (r / self.signal_batch_rows) as usize;
+            let local = (r % self.signal_batch_rows) as usize;
+            if bi >= self.signal.num_batches() {
+                bad_pod5(&path, "signal row out of range");
+            }
             let sb = self.signal_batch(bi);
+            if local >= sb.num_rows() {
+                bad_pod5(&path, "signal row out of range");
+            }
             let sig = column(sb, "signal", &path);
             match sig.data_type() {
                 DataType::LargeBinary => {
