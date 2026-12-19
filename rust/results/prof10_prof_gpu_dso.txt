@@ -1,0 +1,12 @@
+    60.43%  DNAscent            
+    29.82%  libm.so.6           
+     5.35%  libcuda.so.1        
+     2.59%  libc.so.6           
+     0.82%  libz.so.1.2.11      
+     0.60%  [vdso]              
+     0.12%  starter             
+     0.12%  [unknown]           
+     0.07%  apptainer           
+     0.06%  ld-linux-x86-64.so.2
+     0.02%  ldconfig            
+     0.01%  sed                 
