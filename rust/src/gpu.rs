@@ -8,6 +8,7 @@ use crate::cnn::{Model, HID, RAWDEPTH};
 use libloading::os::unix::Library;
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 /// Rows (positions plus zero gaps) per batch. Activations take ROWS * 256 floats per buffer.
@@ -361,6 +362,7 @@ fn serve(mut dev: Box<dyn Backend>, rx: Receiver<Job>) {
 pub struct Gpu {
     tx: Option<Sender<Job>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    pending: AtomicUsize,
 }
 
 impl Drop for Gpu {
@@ -418,7 +420,7 @@ impl Gpu {
             }
         });
         ready_rx.recv().map_err(|e| e.to_string())??;
-        Ok(Gpu { tx: Some(tx), thread: Some(thread) })
+        Ok(Gpu { tx: Some(tx), thread: Some(thread), pending: AtomicUsize::new(0) })
     }
 
     pub fn predict(&self, core: &[u32], res: &[u32], sig: &[f32]) -> Vec<f32> {
@@ -426,8 +428,16 @@ impl Gpu {
         assert_eq!(sig.len(), n * RAWDEPTH);
         let (tx, rx) = channel();
         let job = Job { core: core.to_vec(), res: res.to_vec(), sig: sig.to_vec(), out: vec![0.0; n * 3], tiles: tiles(n), next: 0, done: 0, tx };
+        self.pending.fetch_add(n, Ordering::Relaxed);
         self.tx.as_ref().unwrap().send(job).expect("GPU thread stopped");
-        rx.recv().expect("GPU thread stopped")
+        let out = rx.recv().expect("GPU thread stopped");
+        self.pending.fetch_sub(n, Ordering::Relaxed);
+        out
+    }
+
+    /// Positions sent to this GPU and not yet returned. With several GPUs each read goes to the one with the fewest.
+    pub fn pending(&self) -> usize {
+        self.pending.load(Ordering::Relaxed)
     }
 }
 

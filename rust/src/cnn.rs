@@ -370,29 +370,34 @@ pub struct Model {
     pub(crate) dense_b: Vec<f32>,
 }
 
-/// The detect CNN on the CPU or, with --GPU, on a CUDA device.
+/// The detect CNN on the CPU or, with --GPU, on one or more GPUs.
 pub enum Net {
     Cpu(Model),
-    Gpu(crate::gpu::Gpu),
+    Gpu(Vec<crate::gpu::Gpu>),
 }
 
 impl Net {
-    /// `gpu` is the --GPU argument. If the device cannot be used the model runs on the CPU, as TensorFlow's soft placement does.
+    /// `gpu` is the --GPU argument: one device or a comma-separated list. Devices that cannot be used are left out; if
+    /// none can be used the model runs on the CPU, as TensorFlow's soft placement does.
     pub fn load(dir: &str, gpu: Option<&str>) -> Net {
         let m = Model::load(dir);
-        let Some(d) = gpu else { return Net::Cpu(m) };
-        match d.parse::<i32>().map_err(|_| format!("invalid device {d}")).and_then(|o| crate::gpu::Gpu::new(&m, o)) {
-            Ok(g) => Net::Gpu(g),
-            Err(e) => {
-                eprintln!("Warning: could not use GPU {d} ({e}); running the model on the CPU.");
-                Net::Cpu(m)
-            }
+        let Some(list) = gpu else { return Net::Cpu(m) };
+        let gs: Vec<_> = list
+            .split(',')
+            .filter_map(|d| {
+                d.parse::<i32>().map_err(|_| format!("invalid device {d}")).and_then(|o| crate::gpu::Gpu::new(&m, o)).map_err(|e| eprintln!("Warning: could not use GPU {d} ({e}).")).ok()
+            })
+            .collect();
+        if gs.is_empty() {
+            eprintln!("Warning: running the model on the CPU.");
+            return Net::Cpu(m);
         }
+        Net::Gpu(gs)
     }
     pub fn predict(&self, core: &[u32], res: &[u32], sig: &[f32]) -> Vec<f32> {
         match self {
             Net::Cpu(m) => m.predict(core, res, sig),
-            Net::Gpu(g) => g.predict(core, res, sig),
+            Net::Gpu(gs) => gs.iter().min_by_key(|g| g.pending()).unwrap().predict(core, res, sig),
         }
     }
 }

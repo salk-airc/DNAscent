@@ -1,0 +1,5 @@
+image	gpus	threads	wall_s	cpu_s	reads	reads_per_s	gpu0_util	gpu1_util	identical
+rs10	0	48	47.7	833	13500	283	87	0	1
+mgpu	0	48	48.0	834	13500	281	87	0	1
+mgpu	0,1	24	38.8	821	13500	348	69	63	1
+mgpu	0,1	48	27.7	975	13500	487	80	81	1
