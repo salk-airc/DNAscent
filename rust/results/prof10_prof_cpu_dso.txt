@@ -1,0 +1,11 @@
+    91.13%  DNAscent            
+     5.30%  libc.so.6           
+     3.38%  libm.so.6           
+     0.09%  libz.so.1.2.11      
+     0.07%  [unknown]           
+     0.01%  starter             
+     0.01%  apptainer           
+     0.00%  ld-linux-x86-64.so.2
+     0.00%  squashfuse_ll       
+     0.00%  ldconfig            
+     0.00%  libfuse3.so.3.10.2  
