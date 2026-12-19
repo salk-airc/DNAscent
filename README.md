@@ -71,7 +71,7 @@ podman run --rm --device /dev/dri -v "$PWD":/data ghcr.io/salk-airc/dnascent:lat
 Docker Desktop and OrbStack cannot pass the GPU into a container. With them, use the Docker lines above without `--gpus all` and `--GPU 0`, and the model runs on the CPU.
 
 ### What to expect
-With a GPU, `detect` prints `Running the model on` followed by the GPU's name. If it can't reach the GPU, it prints a warning and runs on the CPU instead. The results are the same, only slower. `-t N` sets the number of CPU threads. With a GPU, use every CPU you have: CPU threads prepare each read before the GPU scores it, so with few threads the GPU sits idle. On an NVIDIA A40, 16 threads kept the GPU 64% busy and 48 threads kept it 95% busy. The default is 1 thread, and `detect` prints a warning if you use `--GPU` with it.
+With a GPU, `detect` prints `Running the model on` followed by the GPU's name. If it can't reach the GPU, it prints a warning and runs on the CPU instead. The results are the same, only slower. `-t N` sets the number of CPU threads. With a GPU, use every CPU you have: CPU threads prepare each read before the GPU scores it, so with few threads the GPU sits idle. On an NVIDIA A40, 16 threads kept the GPU 64% busy and 48 threads kept it 95% busy. To use more than one GPU, list them with commas, for example `--GPU 0,1`. On two A40s with 48 threads, `detect` scored 487 reads per second, against 283 on one. The default is 1 thread, and `detect` prints a warning if you use `--GPU` with it.
 
 NVIDIA GPUs from the Maxwell generation onward run through CUDA, and the host needs only the NVIDIA driver. Other GPUs run through Vulkan. To force one path, set `DNASCENT_GPU_BACKEND=cuda` or `DNASCENT_GPU_BACKEND=wgpu`.
 

@@ -22,7 +22,7 @@ Required arguments are:
   -o,--output               path to output file with extension `detect` (for human-readable format) or `bam` (for modbam format).
 Optional arguments are:
   -t,--threads              number of threads (default is 1 thread),
-  --GPU                     use the GPU device indicated for prediction (default is CPU),
+  --GPU                     use the GPU device indicated for prediction, or several separated by commas, e.g. 0,1 (default is CPU),
   -q,--quality              minimum mapping quality (default is 20),
   -l,--length               minimum read length in bp (default is 1000).
 DNAscent is under active development by the Boemo Group, Department of Pathology, University of Cambridge (https://www.boemogroup.org/).
@@ -111,8 +111,8 @@ fn parse_args(argv: &[String]) -> Args {
             }
             "--GPU" => {
                 let s = val();
-                if s.len() > 1 {
-                    throw("InvalidDevice", format!("Invalid GPU device ID (expected single int): {s}"));
+                if s.split(',').any(|d| d.len() != 1) {
+                    throw("InvalidDevice", format!("Invalid GPU device ID (expected a single int, or several separated by commas): {s}"));
                 }
                 a.gpu = Some(s);
             }
