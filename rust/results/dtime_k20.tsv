@@ -1,0 +1,4 @@
+image	threads	wall_s	cpu_s	reads	reads_per_s	gpu_util	rc
+rs11	4	190.5	749	13500	70.9	27	0
+rs11	24	52.0	961	13500	259.8	88	0
+old	4	3873.3	7647	13500	3.5	4	0
