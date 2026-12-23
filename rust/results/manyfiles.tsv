@@ -1,0 +1,13 @@
+build	mode	reads	wall_s	nfs_MB	opens_per_read	readcalls_per_read
+rs11	startup	0	0.9	0	-	-
+shared	startup	0	1.0	27	-	-
+shared	cold	6000	2.6	517	-	-
+shared	warm	6000	1.3	0	-	-
+rs11	cold	6000	3.7	517	-	-
+rs11	warm	6000	1.8	0	-	-
+shared	cold	6000	2.8	516	-	-
+shared	warm	6000	1.3	0	-	-
+rs11	cold	6000	3.8	516	-	-
+rs11	warm	6000	1.7	0	-	-
+rs11	delay	6000	37.8	0	2.900	16.07
+shared	delay	6000	5.0	0	0.025	1.76
