@@ -39,7 +39,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends libclang-dev &&
 
 COPY rust /src/rust
 WORKDIR /src/rust
-RUN DNASCENT_HDF5_STATIC=/opt/hdf5/lib cargo build --release --locked
+ARG DNASCENT_COMMIT=
+RUN DNASCENT_HDF5_STATIC=/opt/hdf5/lib DNASCENT_COMMIT="${DNASCENT_COMMIT}" cargo build --release --locked
 
 # Ubuntu 26.04 for its Mesa 26.2: older Mesa cannot drive the Venus GPU that Podman's libkrun VM gives containers on a Mac
 FROM ubuntu:26.04
@@ -67,7 +68,7 @@ COPY --from=build /opt/vbz/usr/local/hdf5/lib/plugin /app/vbz
 
 ENV PATH=/app/DNAscent/bin:$PATH \
     HDF5_PLUGIN_PATH=/app/vbz \
-    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics
 
 # `docker run <image> detect ...` runs DNAscent; a command on the PATH (the bash that Nextflow on AWS Batch
 # passes) runs as given

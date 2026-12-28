@@ -5,7 +5,7 @@ DNAscent detects the base analogues BrdU and EdU in single DNA molecules sequenc
 
 When BrdU and EdU are pulsed into cells, replication forks build them into nascent DNA. DNAscent finds those analogue tracks on each read, so you can map replication forks, origins and stalled forks across the genome, which used to take DNA fibre analysis. It also works as a replication stress assay by measuring DNA breaks at replication forks. Data from Flongle, MinION, GridION and PromethION are all supported.
 
-This repository is the Salk AIRC fork of [MBoemo/DNAscent](https://github.com/MBoemo/DNAscent). It ships a Rust implementation of DNAscent 4.2.1 in a container image. It gives the same calls as the C++ release (within 1e-5) and runs on NVIDIA, AMD, Intel and Apple GPUs. In our tests on an NVIDIA A40, `detect` ran about 4.5 times faster than the C++ release on the same GPU.
+This repository is the Salk AIRC fork of [MBoemo/DNAscent](https://github.com/MBoemo/DNAscent). It ships a Rust implementation of DNAscent 4.2.1 in a container image. It runs strict FP32 inference matching the C++ CPU reference within 1e-5 (the C++ GPU build on Ampere and newer NVIDIA GPUs uses TensorFlow TF32, which drifts by up to ~0.019) and supports NVIDIA, AMD, Intel and Apple GPUs. In our tests on an NVIDIA A40, `detect` ran about 4.5 times faster than the C++ release on the same GPU (when C++ cuDNN autotuning stalls are disabled).
 
 ## How it works
 Start from your POD5 files and a bam file that Dorado aligned to your reference genome. Then run:

@@ -77,6 +77,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: |
             DNASCENT_VERSION=${{ steps.version.outputs.version }}
+            DNASCENT_COMMIT=${{ github.sha }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ steps.image.outputs.name }},push-by-digest=true,name-canonical=true,push=true
 
       - name: Export digest
