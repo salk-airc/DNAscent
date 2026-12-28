@@ -114,18 +114,21 @@ pub fn index_main(argv: &[String]) -> i32 {
         i += 2;
     }
 
-    // the C++ walks the tree twice: once to count, once to list
     let mut paths = Vec::new();
     read_directory(&files, &mut paths);
     let pb = ProgressBar::new(paths.len() as u32, false);
-    paths.clear();
     let f = std::fs::File::create(&outfile).unwrap_or_else(|_| throw("IOerror", format!("Could not open file: {outfile}")));
     let mut out = std::io::BufWriter::new(f);
-    read_directory(&files, &mut paths);
     let mut progress = 0u32;
     if let Some(ss) = seqsum {
+        let mut by_name: std::collections::HashMap<&str, &str> = std::collections::HashMap::with_capacity(paths.len());
+        for p in &paths {
+            if let Some(name) = p.rsplit(['/', '\\']).next() {
+                by_name.entry(name).or_insert(p.as_str());
+            }
+        }
         for (id, fname) in parse_sequencing_summary(&ss) {
-            let Some(p) = paths.iter().find(|p| p.rsplit(['/', '\\']).next() == Some(fname.as_str())) else {
+            let Some(&p) = by_name.get(fname.as_str()) else {
                 if get_ext(&fname) != "fast5" {
                     eprintln!("This isn't a fast5 file: {fname}");
                 }
@@ -145,7 +148,7 @@ pub fn index_main(argv: &[String]) -> i32 {
                     }
                 }
                 "pod5" => {
-                    for id in crate::pod5::Pod5::open(p).read_ids() {
+                    for id in crate::pod5::Pod5::read_ids_only(p) {
                         writeln!(out, "{id}\t{p}").unwrap();
                     }
                 }

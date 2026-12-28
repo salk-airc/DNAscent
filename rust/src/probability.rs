@@ -37,6 +37,7 @@ pub fn ln_greater_than(x: f64, y: f64) -> bool {
     if x.is_nan() || y.is_nan() { !x.is_nan() } else { x > y }
 }
 
+#[allow(dead_code)]
 pub fn uniform_pdf(lb: f64, ub: f64, x: f64) -> f64 {
     if x >= lb && x <= ub { 1.0 / (ub - lb) } else { 0.0 }
 }
@@ -46,6 +47,7 @@ pub fn normal_pdf(mu: f64, sigma: f64, x: f64) -> f64 {
     (1.0 / (2.0 * (sigma * sigma) * std::f64::consts::PI).sqrt()) * (-(d * d) / (2.0 * (sigma * sigma))).exp()
 }
 
+#[allow(dead_code)]
 pub fn cauchy_pdf(loc: f64, scale: f64, x: f64) -> f64 {
     let z = (x - loc) / scale;
     1.0 / ((scale * std::f64::consts::PI) * (1.0 + z * z))

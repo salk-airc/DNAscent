@@ -337,21 +337,32 @@ fn progress(prog: u32) {
 }
 
 fn detect_read_lengths(path: &str) -> Vec<i32> {
+    use std::io::{BufRead, BufReader};
     let mut out = Vec::new();
     let mut prog = 0;
     // an unreadable file reads as empty, like an unopened ifstream
-    let text = std::fs::read(path).unwrap_or_default();
-    for line in String::from_utf8_lossy(&text).split('\n') {
-        if !line.starts_with('>') {
-            continue;
+    if let Ok(f) = std::fs::File::open(path) {
+        let mut reader = BufReader::with_capacity(256 * 1024, f);
+        let mut buf = Vec::with_capacity(256);
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            if buf.first() != Some(&b'>') {
+                continue;
+            }
+            let line = String::from_utf8_lossy(&buf);
+            let line = line.trim_end_matches(['\r', '\n']);
+            let c = split(line, ' ');
+            if c.len() != 5 {
+                fail("Assertion `columns.size() == 5' failed.");
+            }
+            out.push((stoi(&c[3]) as i32 - stoi(&c[2]) as i32) / 1000);
+            prog += 1;
+            progress(prog);
         }
-        let c = split(line, ' ');
-        if c.len() != 5 {
-            fail("Assertion `columns.size() == 5' failed.");
-        }
-        out.push((stoi(&c[3]) as i32 - stoi(&c[2]) as i32) / 1000);
-        prog += 1;
-        progress(prog);
     }
     println!(" Done.");
     out
@@ -405,6 +416,7 @@ fn energy_distance(sim: &[f64], sim_self: f64, data: &[f64], data_self: f64, dat
     2.0 * cross_term - sim_self - data_self
 }
 
+#[derive(Default)]
 struct SimResult {
     left: Vec<f64>,
     right: Vec<f64>,
@@ -421,10 +433,12 @@ struct Run {
     lo: i32,
     hi: i32,
     mono: bool,
+    min_t: f64,
+    max_t: f64,
 }
 
-fn runs(t: &[f64], down: bool) -> Vec<Run> {
-    let mut v = Vec::new();
+fn fill_runs(t: &[f64], down: bool, v: &mut Vec<Run>) {
+    v.clear();
     let mut p = 0;
     while p < t.len() {
         if t[p] < 0.0 {
@@ -433,32 +447,55 @@ fn runs(t: &[f64], down: bool) -> Vec<Run> {
         }
         let lo = p;
         let mut mono = true;
+        let (mut min_t, mut max_t) = (t[p], t[p]);
         p += 1;
         while p < t.len() && t[p] >= 0.0 {
-            mono &= if down { t[p] <= t[p - 1] } else { t[p] >= t[p - 1] };
+            let x = t[p];
+            mono &= if down { x <= t[p - 1] } else { x >= t[p - 1] };
+            if x < min_t {
+                min_t = x;
+            }
+            if x > max_t {
+                max_t = x;
+            }
             p += 1;
         }
-        v.push(Run { lo: lo as i32, hi: p as i32 - 1, mono });
+        v.push(Run { lo: lo as i32, hi: p as i32 - 1, mono, min_t, max_t });
     }
-    v
 }
 
-fn run_gillespie(m: i32, v: f64, fr: f64, g: &mut Mt19937) -> SimResult {
+#[derive(Default)]
+struct GillespieScratch {
+    unrep: Vec<u64>,
+    forks: Vec<(i32, i32)>,
+    res: SimResult,
+}
+
+fn run_gillespie_into(m: i32, v: f64, fr: f64, g: &mut Mt19937, sc: &mut GillespieScratch) {
     let m = (m as f64 * MODEL_RES) as i32;
     let v = v * MODEL_RES;
     let fr = fr / MODEL_RES;
     let n = (m + 1) as usize;
-    // bit set = position not yet replicated
-    let mut unrep = vec![!0u64; n.div_ceil(64)];
+    let words = n.div_ceil(64);
+    sc.unrep.clear();
+    sc.unrep.resize(words, !0u64);
     if n % 64 != 0 {
-        *unrep.last_mut().unwrap() = (1u64 << (n % 64)) - 1;
+        *sc.unrep.last_mut().unwrap() = (1u64 << (n % 64)) - 1;
     }
-    let mut forks: Vec<(i32, i32)> = Vec::new();
-    let mut fired = Vec::new();
+    sc.forks.clear();
+    sc.res.fired.clear();
     let mut n_unrep = m + 1;
     let mut t = 0.0f64;
-    let mut left = vec![-1.0f64; n];
-    let mut right = vec![-1.0f64; n];
+    sc.res.left.clear();
+    sc.res.left.resize(n, -1.0f64);
+    sc.res.right.clear();
+    sc.res.right.resize(n, -1.0f64);
+
+    let unrep = &mut sc.unrep;
+    let forks = &mut sc.forks;
+    let left = &mut sc.res.left;
+    let right = &mut sc.res.right;
+    let fired = &mut sc.res.fired;
 
     while n_unrep > 0 || !forks.is_empty() {
         let n_forks = forks.len() as i32;
@@ -500,8 +537,13 @@ fn run_gillespie(m: i32, v: f64, fr: f64, g: &mut Mt19937) -> SimResult {
             forks.push((pos as i32, 1));
             forks.push((pos as i32, -1));
         } else {
+            if v <= 0.0 || n_forks <= 0 {
+                break;
+            }
             let mut k = ((r - fire_rate) / v) as i32;
-            if k >= n_forks {
+            if k < 0 {
+                k = 0;
+            } else if k >= n_forks {
                 k = n_forks - 1;
             }
             let k = k as usize;
@@ -522,8 +564,9 @@ fn run_gillespie(m: i32, v: f64, fr: f64, g: &mut Mt19937) -> SimResult {
             }
         }
     }
-    let (left_runs, right_runs) = (runs(&left, true), runs(&right, false));
-    SimResult { left, right, fired, completion: t, left_runs, right_runs }
+    fill_runs(&sc.res.left, true, &mut sc.res.left_runs);
+    fill_runs(&sc.res.right, false, &mut sc.res.right_runs);
+    sc.res.completion = t;
 }
 
 /// Labelled-segment bounds (eduStart, eduEnd, brduStart, brduEnd) over positions in scan order.
@@ -591,6 +634,9 @@ fn single_fork_call(res: &SimResult, p0: f64, edu_end: f64, p1: f64, rs: i32, re
             if r.lo > top {
                 break;
             }
+            if r.max_t < p0 || r.min_t >= p1 {
+                continue;
+            }
             let (cl, ch) = (r.lo.max(rs), r.hi.min(top));
             // the left scan only starts segments above readStart
             if down && ch <= rs {
@@ -621,7 +667,7 @@ fn single_fork_call(res: &SimResult, p0: f64, edu_end: f64, p1: f64, rs: i32, re
 }
 
 fn run_pulse_chase(res: &SimResult, g: &mut Mt19937, read_lengths: &[i32], edu: f64, brdu: f64) -> Option<(f64, f64)> {
-    if res.completion <= edu + brdu {
+    if res.completion <= edu + brdu || read_lengths.is_empty() {
         return None;
     }
     let pulse_start = g.uniform_real(0.0, res.completion - edu - brdu);
@@ -630,8 +676,11 @@ fn run_pulse_chase(res: &SimResult, g: &mut Mt19937, read_lengths: &[i32], edu: 
     let idx = g.uniform_int(read_lengths.len() as u64 - 1) as usize;
     let mid = ((CHR_LEN / 2) as f64 * MODEL_RES) as i32;
     let len = (read_lengths[idx] as f64 * MODEL_RES) as i32;
+    if len <= 0 {
+        return None;
+    }
     let (rs, re) = (mid - len / 2, mid + len / 2);
-    if rs < 0 || re as f64 >= CHR_LEN as f64 * MODEL_RES {
+    if rs < 0 || rs >= re || re as f64 >= CHR_LEN as f64 * MODEL_RES {
         return None;
     }
     let (es, be, dir) = single_fork_call(res, pulse_start, edu_end, pulse_end, rs, re)?;
@@ -682,19 +731,18 @@ struct Ctx<'a> {
 fn objective(fr: f64, c: &Ctx, land: &mut Landscape, points: &mut Vec<(f64, f64, f64)>) -> (f64, Vec<f64>, Vec<f64>) {
     let per_sim: Vec<(Vec<f64>, Vec<f64>, Vec<i32>)> = (0..N_SIMS)
         .into_par_iter()
-        .map(|sim| {
+        .map_init(GillespieScratch::default, |sc, sim| {
             let mut g = Mt19937::new(42u32.wrapping_add(sim));
-            let res = run_gillespie(CHR_LEN, c.speed, fr, &mut g);
+            run_gillespie_into(CHR_LEN, c.speed, fr, &mut g, sc);
             let (mut b, mut ah) = (Vec::new(), Vec::new());
             for _ in 0..100 {
-                if let Some((x, y)) = run_pulse_chase(&res, &mut g, c.read_lengths, c.edu, c.brdu) {
+                if let Some((x, y)) = run_pulse_chase(&sc.res, &mut g, c.read_lengths, c.edu, c.brdu) {
                     b.push(x);
                     ah.push(y);
                 }
             }
-            let mut o = res.fired;
-            o.sort_unstable();
-            let iods = o.windows(2).map(|w| ((w[1] - w[0]) as f64 / MODEL_RES) as i32).collect();
+            sc.res.fired.sort_unstable();
+            let iods = sc.res.fired.windows(2).map(|w| ((w[1] - w[0]) as f64 / MODEL_RES) as i32).collect();
             (b, ah, iods)
         })
         .collect();
@@ -880,6 +928,9 @@ pub fn main(argv: &[String]) -> i32 {
 
     // smoothed bootstrap parameters of data_max
     let nd = data_max.len();
+    if nd < 2 {
+        fail("meIODy: need at least 2 qualifying single-fork reads to estimate IOD.");
+    }
     let mut mean = 0.0;
     for v in &data_max {
         mean += v;

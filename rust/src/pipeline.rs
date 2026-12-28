@@ -1,8 +1,8 @@
 //! Worker pool that streams items through `work` and hands results to `sink` in input order.
 
 use std::collections::BTreeMap;
-use std::sync::mpsc::{channel, sync_channel};
-use std::sync::Mutex;
+use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Mutex};
 
 pub fn run_ordered<T: Send, R: Send>(
     threads: usize,
@@ -10,11 +10,13 @@ pub fn run_ordered<T: Send, R: Send>(
     work: impl Fn(T) -> R + Sync,
     mut sink: impl FnMut(R),
 ) {
-    let (tx_in, rx_in) = sync_channel::<(usize, T)>(4 * threads);
-    let rx_in = Mutex::new(rx_in);
-    let (tx_out, rx_out) = channel::<(usize, R)>();
+    let workers = threads.max(1);
+    let (tx_in, rx_in) = sync_channel::<(usize, T)>(4 * workers);
+    // bounded output channel prevents unbounded RAM growth if one slow read stalls in-order emission
+    let (tx_out, rx_out) = sync_channel::<(usize, R)>(8 * workers);
     let work = &work;
     std::thread::scope(|sc| {
+        let rx_in = Arc::new(Mutex::new(rx_in));
         sc.spawn(move || {
             for (i, t) in input.enumerate() {
                 if tx_in.send((i, t)).is_err() {
@@ -22,8 +24,8 @@ pub fn run_ordered<T: Send, R: Send>(
                 }
             }
         });
-        for _ in 0..threads.max(1) {
-            let (tx_out, rx_in) = (tx_out.clone(), &rx_in);
+        for _ in 0..workers {
+            let (tx_out, rx_in) = (tx_out.clone(), Arc::clone(&rx_in));
             sc.spawn(move || loop {
                 let next = rx_in.lock().unwrap().recv();
                 match next {
@@ -36,6 +38,8 @@ pub fn run_ordered<T: Send, R: Send>(
                 }
             });
         }
+        // drop our Arc ref so if sink panics and workers exit, rx_in closes and unblocks the producer
+        drop(rx_in);
         drop(tx_out);
         let mut next = 0;
         let mut pending = BTreeMap::new();

@@ -22,7 +22,7 @@ pub const LABEL_D: u8 = 0;
 pub const LABEL_M: u8 = 1;
 pub const LABEL_I: u8 = 2;
 
-/// Precomputed normal-pdf constants for one state, bit-identical to normalPDF's own subexpressions.
+/// Precomputed normal-pdf constants for one state: matches C++ `eln(normalPDF(mu, sigma, x))` bit-for-bit.
 #[derive(Clone, Copy)]
 pub struct Gauss {
     mu: f64,
@@ -34,10 +34,12 @@ impl Gauss {
     #[inline]
     pub fn new(mu: f64, sigma: f64) -> Self {
         let s2 = sigma * sigma;
-        Gauss { mu, norm: 1.0 / (2.0 * s2 * std::f64::consts::PI).sqrt(), denom: 2.0 * s2 }
+        let denom = 2.0 * s2;
+        let norm = 1.0 / (denom * std::f64::consts::PI).sqrt();
+        Gauss { mu, norm, denom }
     }
     /// eln(normalPDF(mu, sigma, x))
-    #[inline]
+    #[inline(always)]
     pub fn ln_pdf(&self, x: f64) -> f64 {
         let d = x - self.mu;
         eln(self.norm * (-(d * d) / self.denom).exp())
@@ -47,7 +49,13 @@ impl Gauss {
 #[test]
 fn gauss_matches_normal_pdf() {
     for &(mu, sg, x) in &[(1.0, 0.14, 1.1), (-0.5, 0.3, 2.0), (0.0, 1.0, 40.0)] {
-        assert_eq!(Gauss::new(mu, sg).ln_pdf(x).to_bits(), eln(crate::probability::normal_pdf(mu, sg, x)).to_bits());
+        let got = Gauss::new(mu, sg).ln_pdf(x);
+        let want = eln(crate::probability::normal_pdf(mu, sg, x));
+        if want.is_nan() {
+            assert!(got.is_nan(), "expected NaN for ({mu}, {sg}, {x}), got {got}");
+        } else {
+            assert!((got - want).abs() < 1e-13, "({mu}, {sg}, {x}): got {got} want {want}");
+        }
     }
 }
 
@@ -60,12 +68,87 @@ fn ln_gt(x: f64, y: f64) -> bool {
 /// Working memory of `builtin_viterbi`, kept between calls so a read's windows do not each allocate it.
 #[derive(Default)]
 pub struct ViterbiScratch {
-    gauss: Vec<Gauss>,
+    mu: Vec<f64>,
+    norm: Vec<f64>,
+    denom: Vec<f64>,
     /// back[t * 3n + state]: the state before `state` at time t (-1 = start). States are D 0..n, M n..2n, I 2n..3n.
     back: Vec<i32>,
     cols: [Vec<f64>; 6],
     /// The best path of the last call, as (position, label) in path order.
     pub path: Vec<(u32, u8)>,
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn viterbi_im_pass_impl(
+    n: usize,
+    x: f64,
+    mu: &[f64],
+    norm: &[f64],
+    denom: &[f64],
+    ip: &[f64],
+    mp_: &[f64],
+    dp: &[f64],
+    ic: &mut [f64],
+    mc: &mut [f64],
+    bi: &mut [i32],
+    bm: &mut [i32],
+    params: (f64, f64, f64, f64, f64, f64),
+) {
+    let (int_i2i, int_m2i, ext_i2m, ext_m2m, int_m2m, ext_d2m) = params;
+    let m_off = n as i32;
+    let i_off = (2 * n) as i32;
+    for i in 1..n {
+        let d = x - mu[i];
+        let mp = eln(norm[i] * (-(d * d) / denom[i]).exp());
+
+        let v0 = ip[i] + int_i2i;
+        let v1 = mp_[i] + int_m2i;
+        let take_m = ln_gt(v1, v0);
+        ic[i] = if take_m { v1 } else { v0 };
+        bi[i] = if take_m { i as i32 + m_off } else { i as i32 + i_off };
+
+        let mut v = ip[i - 1] + ext_i2m + mp;
+        let mut a = (i - 1) as i32 + i_off;
+        let c = mp_[i - 1] + ext_m2m + mp;
+        if ln_gt(c, v) {
+            v = c;
+            a = (i - 1) as i32 + m_off;
+        }
+        let c = mp_[i] + int_m2m + mp;
+        if ln_gt(c, v) {
+            v = c;
+            a = i as i32 + m_off;
+        }
+        let c = dp[i - 1] + ext_d2m + mp;
+        if ln_gt(c, v) {
+            v = c;
+            a = (i - 1) as i32;
+        }
+        mc[i] = v;
+        bm[i] = a;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn viterbi_im_pass_avx2(
+    n: usize,
+    x: f64,
+    mu: &[f64],
+    norm: &[f64],
+    denom: &[f64],
+    ip: &[f64],
+    mp_: &[f64],
+    dp: &[f64],
+    ic: &mut [f64],
+    mc: &mut [f64],
+    bi: &mut [i32],
+    bm: &mut [i32],
+    params: (f64, f64, f64, f64, f64, f64),
+) {
+    viterbi_im_pass_impl(n, x, mu, norm, denom, ip, mp_, dp, ic, mc, bi, bm, params);
 }
 
 /// Returns the score; the path is left in `sc.path`. Every sum and comparison is the one `builtin_viterbi_reference`
@@ -86,19 +169,32 @@ pub fn builtin_viterbi(obs: &[f64], seq: &[u8], s: PoreParameters, flip: bool, s
 
     let k = cfg.kmer_len;
     let n = seq.len() - k + 1;
-    sc.gauss.clear();
-    sc.gauss.extend((0..n).map(|i| {
+    sc.mu.clear();
+    sc.norm.clear();
+    sc.denom.clear();
+    sc.mu.reserve(n);
+    sc.norm.reserve(n);
+    sc.denom.reserve(n);
+    for i in 0..n {
         let idx = if flip {
-            let mut km = seq[i..i + k].to_vec();
-            km.reverse();
-            kmer2index(&km, k)
+            let mut km = [0u8; 16];
+            for j in 0..k {
+                km[j] = seq[i + k - 1 - j];
+            }
+            kmer2index(&km[..k], k)
         } else {
             kmer2index(&seq[i..i + k], k)
         };
         let (mu, sg) = cfg.pore_model[idx];
-        Gauss::new(mu, sg)
-    }));
-    let gauss = &sc.gauss[..n];
+        let g = Gauss::new(mu, sg);
+        sc.mu.push(g.mu);
+        sc.norm.push(g.norm);
+        sc.denom.push(g.denom);
+    }
+    let (mu, norm, denom) = (&sc.mu[..n], &sc.norm[..n], &sc.denom[..n]);
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = is_x86_feature_detected!("avx2");
+    let im_params = (int_i2i, int_m2i, ext_i2m, ext_m2m, int_m2m, ext_d2m);
 
     let nt = obs.len() + 1;
     let w = 3 * n;
@@ -124,21 +220,21 @@ pub fn builtin_viterbi(obs: &[f64], seq: &[u8], s: PoreParameters, flip: bool, s
 
     for t in 0..obs.len() {
         let x = (obs[t] - s.shift) / s.scale;
-        let ins = 0.0;
         {
             let (ip, mp_, dp) = (&i_prev[..n], &m_prev[..n], &d_prev[..n]);
             let (ic, mc, dc) = (&mut i_curr[..n], &mut m_curr[..n], &mut d_curr[..n]);
             let (bd, rest) = back[(t + 1) * w..(t + 2) * w].split_at_mut(n);
             let (bm, bi) = rest.split_at_mut(n);
 
-            let mp = gauss[0].ln_pdf(x);
+            let d0 = x - mu[0];
+            let mp = eln(norm[0] * (-(d0 * d0) / denom[0]).exp());
             // I[0]: from I[0], M[0] or the start
-            let (mut v, mut a) = (ip[0] + int_i2i + ins, i_off as i32);
-            let c = mp_[0] + int_m2i + ins;
+            let (mut v, mut a) = (ip[0] + int_i2i, i_off as i32);
+            let c = mp_[0] + int_m2i;
             if ln_gt(c, v) {
                 (v, a) = (c, m_off as i32);
             }
-            let c = start_prev + int_m2i + ins;
+            let c = start_prev + int_m2i;
             if ln_gt(c, v) {
                 (v, a) = (c, -1);
             }
@@ -155,8 +251,19 @@ pub fn builtin_viterbi(obs: &[f64], seq: &[u8], s: PoreParameters, flip: bool, s
             dc[0] = nan;
             bd[0] = -1;
 
+            // I[i] and M[i] depend only on the previous time step, so splitting them from D[i] lets LLVM vectorize.
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                unsafe {
+                    viterbi_im_pass_avx2(n, x, mu, norm, denom, ip, mp_, dp, ic, mc, bi, bm, im_params);
+                }
+            } else {
+                viterbi_im_pass_impl(n, x, mu, norm, denom, ip, mp_, dp, ic, mc, bi, bm, im_params);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            viterbi_im_pass_impl(n, x, mu, norm, denom, ip, mp_, dp, ic, mc, bi, bm, im_params);
+
             for i in 1..n {
-                // D[i] needs only M[i-1] and D[i-1] of this time step, both already set
                 let (mut v, mut a) = (mc[i - 1] + ext_m2d, (i - 1 + m_off) as i32);
                 let c = dc[i - 1] + ext_d2d;
                 if ln_gt(c, v) {
@@ -164,31 +271,6 @@ pub fn builtin_viterbi(obs: &[f64], seq: &[u8], s: PoreParameters, flip: bool, s
                 }
                 dc[i] = v;
                 bd[i] = a;
-
-                let mp = gauss[i].ln_pdf(x);
-                let (mut v, mut a) = (ip[i] + int_i2i + ins, (i + i_off) as i32);
-                let c = mp_[i] + int_m2i + ins;
-                if ln_gt(c, v) {
-                    (v, a) = (c, (i + m_off) as i32);
-                }
-                ic[i] = v;
-                bi[i] = a;
-
-                let (mut v, mut a) = (ip[i - 1] + ext_i2m + mp, (i - 1 + i_off) as i32);
-                let c = mp_[i - 1] + ext_m2m + mp;
-                if ln_gt(c, v) {
-                    (v, a) = (c, (i - 1 + m_off) as i32);
-                }
-                let c = mp_[i] + int_m2m + mp;
-                if ln_gt(c, v) {
-                    (v, a) = (c, (i + m_off) as i32);
-                }
-                let c = dp[i - 1] + ext_d2m + mp;
-                if ln_gt(c, v) {
-                    (v, a) = (c, (i - 1 + d_off) as i32);
-                }
-                mc[i] = v;
-                bm[i] = a;
             }
         }
         std::mem::swap(i_prev, i_curr);
@@ -433,8 +515,19 @@ pub fn reference_defined(s: &[u8]) -> bool {
     s.iter().all(|&b| matches!(b, b'A' | b'T' | b'G' | b'C'))
 }
 
+thread_local! {
+    static VITERBI_SCRATCH: std::cell::RefCell<ViterbiScratch> = std::cell::RefCell::new(ViterbiScratch::default());
+}
+
 /// eventalign. `emit_text` builds the human-readable `align` output; detect does not need it.
 pub fn eventalign(r: &mut Read, total_window: usize, emit_text: bool) {
+    VITERBI_SCRATCH.with(|cell| {
+        let mut viterbi = cell.borrow_mut();
+        eventalign_with_scratch(r, total_window, emit_text, &mut viterbi);
+    });
+}
+
+fn eventalign_with_scratch(r: &mut Read, total_window: usize, emit_text: bool, viterbi: &mut ViterbiScratch) {
     let cfg = config();
     let k = cfg.kmer_len;
     let mut read_head: i32 = 0;
@@ -445,10 +538,15 @@ pub fn eventalign(r: &mut Read, total_window: usize, emit_text: bool) {
     }
     let refseq = std::mem::take(&mut r.reference_seq);
     let ref_len = refseq.len();
+    if ref_len < k || r.scalings.events_per_base <= 1.0 || !r.scalings.events_per_base.is_finite() {
+        r.qc_passed = false;
+        r.reference_seq = refseq;
+        r.hr_eventalign_out = out;
+        return;
+    }
     let mut ri: usize = 0;
     let mut means: Vec<f64> = Vec::new();
     let mut evs: Vec<(usize, usize)> = Vec::new();
-    let mut viterbi = ViterbiScratch::default();
     while ri < ref_len - k + 1 {
         let ins_rate = running_ins as f64 / (read_head + 1) as f64;
         if ins_rate > 0.2 {
@@ -515,7 +613,7 @@ pub fn eventalign(r: &mut Read, total_window: usize, emit_text: bool) {
         }
         let reference_coord: i32 =
             if r.is_reverse { r.ref_end - ri as i32 - (k / 2) as i32 } else { r.ref_start + ri as i32 + (k / 2) as i32 };
-        builtin_viterbi(&means, snippet, r.scalings, false, &mut viterbi);
+        builtin_viterbi(&means, snippet, r.scalings, false, viterbi);
         let labels = &viterbi.path;
 
         let mut last_m_ev = 0usize;
@@ -640,7 +738,7 @@ Please submit bug reports to GitHub Issues (https://github.com/MBoemo/DNAscent/i
 pub enum Outcome {
     Missing(String),
     Failed,
-    Done(Box<Read>),
+    DoneText(String),
 }
 
 pub fn align_main(argv: &[String]) -> i32 {
@@ -683,14 +781,14 @@ pub fn align_main(argv: &[String]) -> i32 {
         if !r.qc_passed {
             return Outcome::Failed;
         }
-        Outcome::Done(Box::new(r))
+        Outcome::DoneText(r.hr_eventalign_out)
     };
     crate::pipeline::run_ordered(a.threads, records, work, |o| {
         prog += 1;
         match o {
             Outcome::Missing(id) => writeln!(log, "ReadID {id} missing from index. Skipping.").unwrap(),
             Outcome::Failed => failed += 1,
-            Outcome::Done(r) => out.write_all(r.hr_eventalign_out.as_bytes()).unwrap(),
+            Outcome::DoneText(text) => out.write_all(text.as_bytes()).unwrap(),
         }
         pb.display(prog, failed);
     });

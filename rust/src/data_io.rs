@@ -1,6 +1,6 @@
 use crate::common::{atof, exit_failure_stdout, fail};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -26,8 +26,10 @@ pub struct Config {
     pub window_length_align: usize,
     pub fn_dnn_model: &'static str,
     pub pore_model: PoreModel,
+    pub pore_model_k0: Vec<f64>,
     pub analogue_model: PoreModel,
     pub unlabelled_model: PoreModel,
+    pub unlabelled_model_k0: Vec<f64>,
     pub hmm: HmmTransitionProbs,
     pub banded: AdaptiveBandedParams,
 }
@@ -37,13 +39,24 @@ static CONFIG: OnceLock<Config> = OnceLock::new();
 pub fn config() -> &'static Config {
     CONFIG.get_or_init(|| {
         let k = 9;
+        let pore_model = import_pore_model_static_stdv("r10.4.1_400bps.nucleotide.9mer.model", k);
+        let unlabelled_model = import_pore_model_fit_stdv("r10.4.1_unlabelled_gaussian.model", k);
+        let analogue_model = import_pore_model_fit_stdv("r10.4.1_BrdU_gaussian.model", k);
+        let c0 = (0.3989422804014327f64).ln() as f32 as f64;
+        let precompute_k0 = |m: &PoreModel| -> Vec<f64> {
+            m.iter().map(|&(_, s)| if s > 0.0 { c0 - s.ln() } else { f64::NAN }).collect()
+        };
+        let pore_model_k0 = precompute_k0(&pore_model);
+        let unlabelled_model_k0 = precompute_k0(&unlabelled_model);
         Config {
             kmer_len: k,
             window_length_align: 50,
             fn_dnn_model: "dnn_models/detect_model_BrdUEdU_DNAr10_4_1/",
-            pore_model: import_pore_model_static_stdv("r10.4.1_400bps.nucleotide.9mer.model", k),
-            unlabelled_model: import_pore_model_fit_stdv("r10.4.1_unlabelled_gaussian.model", k),
-            analogue_model: import_pore_model_fit_stdv("r10.4.1_BrdU_gaussian.model", k),
+            pore_model,
+            pore_model_k0,
+            unlabelled_model,
+            unlabelled_model_k0,
+            analogue_model,
             hmm: HmmTransitionProbs {
                 external_d2d: 0.3,
                 external_d2m: 0.7,
@@ -74,7 +87,7 @@ pub fn exe_path() -> &'static str {
 }
 
 pub fn git_commit() -> &'static str {
-    option_env!("DNASCENT_COMMIT").unwrap_or("e830fe7ba75392dfc0f4f7d4cd89f8509fec86df")
+    option_env!("DNASCENT_COMMIT").filter(|s| !s.is_empty()).unwrap_or("e830fe7ba75392dfc0f4f7d4cd89f8509fec86df")
 }
 
 #[inline]
@@ -177,22 +190,25 @@ pub fn import_pore_model_fit_stdv(filename: &str, k: usize) -> PoreModel {
 pub fn import_reference_pfasta(path: &str) -> HashMap<String, String> {
     print!("Importing reference... ");
     let _ = std::io::stdout().flush();
-    let mut data = Vec::new();
-    let res = if path == "-" {
-        std::io::stdin().read_to_end(&mut data)
-    } else {
-        std::fs::File::open(path).and_then(|mut f| f.read_to_end(&mut data))
-    };
-    if let Err(e) = res {
-        fail(format!("DNAscent: {path}: {e}"));
-    }
     let mut reference = HashMap::new();
     let mut name: Option<String> = None;
     let mut seq: Vec<u8> = Vec::new();
-    for line in data.split(|&c| c == b'\n') {
+    let mut reader: Box<dyn BufRead> = if path == "-" {
+        Box::new(BufReader::with_capacity(256 * 1024, std::io::stdin()))
+    } else {
+        let f = std::fs::File::open(path).unwrap_or_else(|e| fail(format!("DNAscent: {path}: {e}")));
+        Box::new(BufReader::with_capacity(256 * 1024, f))
+    };
+    let mut line = Vec::with_capacity(1024);
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line).unwrap_or_else(|e| fail(format!("DNAscent: {path}: {e}")));
+        if n == 0 {
+            break;
+        }
         if line.first() == Some(&b'>') {
             if let Some(n) = name.take() {
-                reference.insert(n, String::from_utf8(std::mem::take(&mut seq)).unwrap());
+                reference.insert(n, String::from_utf8_lossy(&std::mem::take(&mut seq)).into_owned());
             }
             let h = &line[1..];
             let end = h.iter().position(|c| c.is_ascii_whitespace()).unwrap_or(h.len());
@@ -204,13 +220,14 @@ pub fn import_reference_pfasta(path: &str) -> HashMap<String, String> {
         }
     }
     if let Some(n) = name {
-        reference.insert(n, String::from_utf8(seq).unwrap());
+        reference.insert(n, String::from_utf8_lossy(&seq).into_owned());
     }
     println!("ok.");
     reference
 }
 
 /// Line-based FASTA import (import_reference in the C++), used by trainGMM.
+#[allow(dead_code)]
 pub fn import_reference(path: &str) -> HashMap<String, String> {
     let f = std::fs::File::open(path).unwrap_or_else(|_| io_error(path));
     let mut reference: HashMap<String, String> = HashMap::new();

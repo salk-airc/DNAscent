@@ -84,7 +84,7 @@ fn parse_args(argv: &[String]) -> Args {
                 a.order = val();
                 has_order = true;
             }
-            "-t" | "--threads" => a.threads = stoi(&val()) as i32 as u32,
+            "-t" | "--threads" => a.threads = stoi(&val()).max(1) as u32,
             "--markOrigins" => (a.mark_origins, step) = (true, 1),
             "--markTerminations" => (a.mark_terms, step) = (true, 1),
             "--markForks" => (a.mark_forks, step) = (true, 1),
@@ -268,16 +268,34 @@ impl DetRead {
             }
         }
         let probs: Vec<f64> = aux_b_ints(rec, b"ML").unwrap_or_default().into_iter().map(|v| v as f64 / 255.0).collect();
+        if brdu_rng.1 > probs.len() || edu_rng.1 > probs.len() {
+            crate::common::fail(format!(
+                "Malformed modBAM ML tag on read {}: expected at least {} values, found {}.",
+                String::from_utf8_lossy(rec.qname()),
+                brdu_rng.1.max(edu_rng.1),
+                probs.len()
+            ));
+        }
         let mut brdu = probs[brdu_rng.0..brdu_rng.1].to_vec();
         let mut edu = probs[edu_rng.0..edu_rng.1].to_vec();
+        if brdu.len() != coords.len() || edu.len() != coords.len() {
+            crate::common::fail(format!(
+                "Malformed modBAM MM/ML tag on read {}: BrdU ({}) / EdU ({}) / coords ({}) length mismatch.",
+                String::from_utf8_lossy(rec.qname()),
+                brdu.len(),
+                edu.len(),
+                coords.len()
+            ));
+        }
         if is_reverse {
             brdu.reverse();
             edu.reverse();
             coords.reverse();
         }
+        let chrom = names.get(rec.tid() as usize).cloned().unwrap_or_else(|| "*".to_string());
         DetRead {
             id: String::from_utf8_lossy(rec.qname()).into_owned(),
-            chrom: names[rec.tid() as usize].clone(),
+            chrom,
             ref_start: cm.ref_start,
             ref_end: cm.ref_end,
             strand: if is_reverse { "rev" } else { "fwd" }.into(),
@@ -419,6 +437,9 @@ fn segments(coords: &[i32], prim: &[u8], other: &[u8], thym: &[u8], v: &Calls) -
     let mut out = Vec::new();
     let push = |out: &mut Vec<Seg>, mut si: usize, mut ei: usize| {
         let (l, r) = segmentation_trim(v, si, ei);
+        if si + l > ei.saturating_sub(r) || si + l >= coords.len() {
+            return;
+        }
         si += l;
         ei -= r;
         out.push(seg(coords[si], si as i32, coords[ei], ei as i32));

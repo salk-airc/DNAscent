@@ -71,6 +71,7 @@ macro_rules! bindings {
                 dget_create_plist: unsafe extern "C" fn(Hid) -> Hid,
                 pget_filter: unsafe extern "C" fn(Hid, c_uint, *mut c_uint, *mut usize, *mut c_uint, usize, *mut c_char, *mut c_uint) -> i32,
                 pclose: unsafe extern "C" fn(Hid) -> i32,
+                sndims: unsafe extern "C" fn(Hid) -> i32,
                 sdims: unsafe extern "C" fn(Hid, *mut u64, *mut u64) -> i32,
                 sclose: unsafe extern "C" fn(Hid) -> i32,
                 gopen: unsafe extern "C" fn(Hid, *const c_char, Hid) -> Hid,
@@ -83,34 +84,38 @@ macro_rules! bindings {
                 native_float: Hid,
             }
 
-            fn f(lib: &Library) -> F {
-                // the symbol types come from the field types
-                unsafe fn s<T: Copy>(lib: &Library, name: &str) -> T {
-                    *lib.get::<T>(format!("{name}\0").as_bytes()).unwrap_or_else(|_| crate::common::fail(format!("libhdf5 lacks {name}")))
-                }
-                unsafe {
-                    F {
-                        fopen: s(lib, "H5Fopen"),
-                        fclose: s(lib, "H5Fclose"),
-                        dopen: s(lib, "H5Dopen2"),
-                        dclose: s(lib, "H5Dclose"),
-                        dread: s(lib, "H5Dread"),
-                        dget_space: s(lib, "H5Dget_space"),
-                        dget_create_plist: s(lib, "H5Dget_create_plist"),
-                        pget_filter: s(lib, "H5Pget_filter2"),
-                        pclose: s(lib, "H5Pclose"),
-                        sdims: s(lib, "H5Sget_simple_extent_dims"),
-                        sclose: s(lib, "H5Sclose"),
-                        gopen: s(lib, "H5Gopen2"),
-                        gclose: s(lib, "H5Gclose"),
-                        ginfo: s(lib, "H5Gget_info_by_name"),
-                        lname: s(lib, "H5Lget_name_by_idx"),
-                        aopen: s(lib, "H5Aopen"),
-                        aread: s(lib, "H5Aread"),
-                        aclose: s(lib, "H5Aclose"),
-                        native_float: *s::<*const Hid>(lib, "H5T_NATIVE_FLOAT_g"),
+            fn f(lib: &Library) -> &'static F {
+                static CACHE: OnceLock<F> = OnceLock::new();
+                CACHE.get_or_init(|| {
+                    // the symbol types come from the field types
+                    unsafe fn s<T: Copy>(lib: &Library, name: &str) -> T {
+                        *lib.get::<T>(format!("{name}\0").as_bytes()).unwrap_or_else(|_| crate::common::fail(format!("libhdf5 lacks {name}")))
                     }
-                }
+                    unsafe {
+                        F {
+                            fopen: s(lib, "H5Fopen"),
+                            fclose: s(lib, "H5Fclose"),
+                            dopen: s(lib, "H5Dopen2"),
+                            dclose: s(lib, "H5Dclose"),
+                            dread: s(lib, "H5Dread"),
+                            dget_space: s(lib, "H5Dget_space"),
+                            dget_create_plist: s(lib, "H5Dget_create_plist"),
+                            pget_filter: s(lib, "H5Pget_filter2"),
+                            pclose: s(lib, "H5Pclose"),
+                            sndims: s(lib, "H5Sget_simple_extent_ndims"),
+                            sdims: s(lib, "H5Sget_simple_extent_dims"),
+                            sclose: s(lib, "H5Sclose"),
+                            gopen: s(lib, "H5Gopen2"),
+                            gclose: s(lib, "H5Gclose"),
+                            ginfo: s(lib, "H5Gget_info_by_name"),
+                            lname: s(lib, "H5Lget_name_by_idx"),
+                            aopen: s(lib, "H5Aopen"),
+                            aread: s(lib, "H5Aread"),
+                            aclose: s(lib, "H5Aclose"),
+                            native_float: *s::<*const Hid>(lib, "H5T_NATIVE_FLOAT_g"),
+                        }
+                    }
+                })
             }
 
             fn float_attr(f: &F, group: Hid, name: &str) -> f32 {
@@ -161,7 +166,16 @@ macro_rules! bindings {
                     }
                     let space = (f.dget_space)(dset);
                     if space < 0 {
+                        (f.dclose)(dset);
+                        (f.fclose)(file);
                         throw("BadFast5Field", "fast5 field could not be opened.");
+                    }
+                    let ndims = (f.sndims)(space);
+                    if ndims != 1 {
+                        (f.sclose)(space);
+                        (f.dclose)(dset);
+                        (f.fclose)(file);
+                        throw("BadFast5Field", format!("expected 1D fast5 signal dataset, got {ndims}D."));
                     }
                     let mut n = 0u64;
                     (f.sdims)(space, &mut n, std::ptr::null_mut());

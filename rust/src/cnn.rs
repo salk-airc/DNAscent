@@ -382,22 +382,30 @@ impl Net {
     pub fn load(dir: &str, gpu: Option<&str>) -> Net {
         let m = Model::load(dir);
         let Some(list) = gpu else { return Net::Cpu(m) };
-        let gs: Vec<_> = list
-            .split(',')
-            .filter_map(|d| {
-                d.parse::<i32>().map_err(|_| format!("invalid device {d}")).and_then(|o| crate::gpu::Gpu::new(&m, o)).map_err(|e| eprintln!("Warning: could not use GPU {d} ({e}).")).ok()
-            })
-            .collect();
+        let mut backend_lock: Option<&'static str> = None;
+        let mut gs = Vec::new();
+        for d in list.split(',') {
+            match d.parse::<i32>().map_err(|_| format!("invalid device {d}")).and_then(|o| crate::gpu::Gpu::new_with_backend(&m, o, backend_lock)) {
+                Ok((g, kind)) => {
+                    // Keep multi-GPU runs on one backend so an invalid CUDA ordinal cannot silently mix in a slow iGPU.
+                    if backend_lock.is_none() {
+                        backend_lock = Some(kind);
+                    }
+                    gs.push(g);
+                }
+                Err(e) => eprintln!("Warning: could not use GPU {d} ({e})."),
+            }
+        }
         if gs.is_empty() {
             eprintln!("Warning: running the model on the CPU.");
             return Net::Cpu(m);
         }
         Net::Gpu(gs)
     }
-    pub fn predict(&self, core: &[u32], res: &[u32], sig: &[f32]) -> Vec<f32> {
+    pub fn predict_owned(&self, core: Vec<u32>, res: Vec<u32>, sig: Vec<f32>) -> Vec<f32> {
         match self {
-            Net::Cpu(m) => m.predict(core, res, sig),
-            Net::Gpu(gs) => gs.iter().min_by_key(|g| g.pending()).unwrap().predict(core, res, sig),
+            Net::Cpu(m) => m.predict(&core, &res, &sig),
+            Net::Gpu(gs) => gs.iter().min_by_key(|g| g.pending()).unwrap().predict_owned(core, res, sig),
         }
     }
 }

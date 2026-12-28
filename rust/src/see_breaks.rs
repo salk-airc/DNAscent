@@ -85,13 +85,9 @@ impl Mt19937 {
         } else if urange == 0xffff_ffff {
             self.next() as u64
         } else {
-            // b < a (no reads or tracks left, or a read shorter than 2*fsBoundary) sends libstdc++ into
-            // unbounded upscaling recursion and the C++ dies of a stack overflow (SIGSEGV); do the same.
-            // A worker thread must not exit() here: main holds the stdout lock.
-            unsafe {
-                libc::raise(libc::SIGSEGV);
-            }
-            unreachable!()
+            crate::common::fail(format!(
+                "seeBreaks: invalid sampling range [{a}, {b}] (no qualifying reads or analogue tracks long enough for boundary window)."
+            ));
         };
         (ret as i64 + a as i64) as i32
     }
@@ -242,14 +238,25 @@ fn progress(prog: usize, out: &mut impl Write) {
 }
 
 fn detect_unpack(path: &str, min_len: i32, v5: &mut Vec<i32>, v3: &mut Vec<i32>, out: &mut impl Write) {
-    let Ok(bytes) = std::fs::read(path) else { return };
+    use std::io::{BufRead, BufReader};
+    let Ok(f) = std::fs::File::open(path) else { return };
+    let mut reader = BufReader::with_capacity(256 * 1024, f);
+    let mut buf = Vec::with_capacity(256);
     let mut prog = 0;
-    for line in bytes.split(|&c| c == b'\n') {
-        if line.first() != Some(&b'>') {
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if buf.first() != Some(&b'>') {
             continue;
         }
-        let line = String::from_utf8_lossy(line);
+        let line = String::from_utf8_lossy(&buf);
         let cols: Vec<&str> = line.split_ascii_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
         let (start, end) = (int(cols[2]), int(cols[3]));
         if end - start < min_len {
             continue;
@@ -336,6 +343,10 @@ pub fn main(argv: &[String]) -> i32 {
     let mut read_ids: HashSet<&str> = HashSet::new();
     let mut dups: HashSet<&str> = HashSet::new();
     for cols in left_rows.iter().chain(&right_rows) {
+        if cols.len() < 4 {
+            let _ = out.flush();
+            crate::common::fail("Error: Incorrect number of columns in forkSense bed file");
+        }
         if !read_ids.insert(&cols[3]) {
             dups.insert(&cols[3]);
         }
@@ -343,6 +354,10 @@ pub fn main(argv: &[String]) -> i32 {
 
     let mut an: HashMap<String, (i32, i32)> = HashMap::new();
     for cols in bed_rows(&args.analogue) {
+        if cols.len() < 4 {
+            let _ = out.flush();
+            crate::common::fail(format!("Error: Incorrect number of columns in analogue bed file {}", args.analogue));
+        }
         if !dups.contains(cols[3].as_str()) {
             let v = (int(&cols[1]), int(&cols[2]));
             an.insert(cols[3].clone(), v);
@@ -431,6 +446,10 @@ pub fn main(argv: &[String]) -> i32 {
         })
         .collect();
 
+    // release stdout lock before spawning worker threads so worker diagnostics never deadlock
+    let _ = out.flush();
+    drop(out);
+
     // every simulation/observation call reseeds its own generator, so the 12 runs are independent
     let (sims, obss): (Vec<Vec<f64>>, Vec<Vec<f64>>) = std::thread::scope(|s| {
         let (v5, v3, track_lens) = (&v5, &v3, &track_lens);
@@ -445,6 +464,7 @@ pub fn main(argv: &[String]) -> i32 {
             .collect();
         handles.into_iter().map(|(a, b)| (a.join().unwrap(), b.join().unwrap())).unzip()
     });
+    let mut out = stdout.lock();
     let total_sim: Vec<f64> = sims.concat();
     let total_obs: Vec<f64> = obss.concat();
 

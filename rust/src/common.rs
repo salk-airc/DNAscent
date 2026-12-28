@@ -294,11 +294,9 @@ fn insertion_sort<T: Copy>(v: &mut [T], first: usize, last: usize, less: impl Fn
 
 fn unguarded_linear_insert<T: Copy>(v: &mut [T], mut last: usize, less: impl Fn(&T, &T) -> bool) {
     let val = v[last];
-    let mut next = last - 1;
-    while less(&val, &v[next]) {
-        v[last] = v[next];
-        last = next;
-        next -= 1;
+    while last > 0 && less(&val, &v[last - 1]) {
+        v[last] = v[last - 1];
+        last -= 1;
     }
     v[last] = val;
 }
@@ -377,6 +375,27 @@ pub fn sorted_nth_f64(v: &mut [f64], k: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cxx_sort_handles_nan_without_panic() {
+        for n in [1usize, 2, 16, 17, 32, 64, 200] {
+            let mut v: Vec<f64> = (0..n).map(|i| (n - i) as f64).collect();
+            v[0] = 1e9;
+            if n > 1 {
+                v[1] = f64::NAN;
+            }
+            if n > 17 {
+                v[17] = -1e9;
+            }
+            sort_f64(&mut v);
+            let mut v2 = vec![f64::NAN; n];
+            if n > 20 {
+                v2[20] = -5.0;
+                v2[0] = 5.0;
+            }
+            sort_f64(&mut v2);
+        }
+    }
 
     #[test]
     fn cxx_sort_matches_std_without_nan() {

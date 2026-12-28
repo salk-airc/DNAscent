@@ -31,6 +31,7 @@ impl<T: Copy + Default> DenseMap<T> {
         self.vals[k]
     }
     /// map[k] read: absent keys read as T::default()
+    #[allow(dead_code)]
     #[inline]
     pub fn get_or_default(&self, k: usize) -> T {
         if self.contains(k) {
@@ -47,6 +48,7 @@ impl<T: Copy + Default> DenseMap<T> {
         }
         self.vals[k]
     }
+    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.present.iter().filter(|p| **p).count()
     }
@@ -124,6 +126,7 @@ pub fn ref_span(record: &Record) -> (i32, i32) {
     (record.pos() as i32, record.pos() as i32 + rpos)
 }
 
+#[allow(dead_code)]
 pub fn indel_fast_fail(record: &Record, max_i: i32, max_d: i32) -> bool {
     for c in record.cigar().iter() {
         match c {

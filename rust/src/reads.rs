@@ -147,7 +147,12 @@ impl Read {
             }
         }
         let m = parse_cigar(&record);
-        let reference_mapped_to = target_names[record.tid() as usize].clone();
+        let tid = record.tid();
+        let reference_mapped_to = if tid >= 0 && (tid as usize) < target_names.len() {
+            target_names[tid as usize].clone()
+        } else {
+            String::new()
+        };
         let (filename, pod5_batch, pod5_row, missing) = match index.get(&read_id_fetch) {
             Some(e) => (e.filepath.clone(), e.batch_index, e.row_index, false),
             None => (String::new(), 0, 0, true),
@@ -254,6 +259,7 @@ impl Read {
 }
 
 /// Dorado signal slicing (ns/ts tags, plus sp for split reads), as in pod5_getSignal/fast5_getSignal.
+#[allow(dead_code)]
 pub fn trim_dorado(r: &mut Read) {
     if r.signal_length > 0 {
         let split = r.read_id != r.read_id_fetch;

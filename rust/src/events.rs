@@ -23,11 +23,19 @@ struct Detector<'a> {
 const DEF_PEAK_POS: i64 = -1;
 const DEF_PEAK_VAL: f32 = f32::MAX;
 
-fn compute_tstat(sum: &[f64], sumsq: &[f64], d: usize, w: usize) -> Vec<f32> {
-    let mut tstat = vec![0.0f32; d];
+thread_local! {
+    static DETECT_SCRATCH: std::cell::RefCell<(Vec<f64>, Vec<f64>, Vec<f32>, Vec<f32>)> =
+        std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+    static THEIL_SEN_SCRATCH: std::cell::RefCell<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> =
+        std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+}
+
+fn compute_tstat_into(sum: &[f64], sumsq: &[f64], d: usize, w: usize, tstat: &mut Vec<f32>) {
+    tstat.clear();
+    tstat.resize(d, 0.0f32);
     let wf = w as f32;
     if d < 2 * w || w < 2 {
-        return tstat;
+        return;
     }
     for i in w..=d - w {
         let mut sum1 = sum[i];
@@ -45,7 +53,6 @@ fn compute_tstat(sum: &[f64], sumsq: &[f64], d: usize, w: usize) -> Vec<f32> {
         let delta = mean2 - mean1;
         tstat[i] = ((delta as f64).abs() / ((combined_var / wf) as f64).sqrt()) as f32;
     }
-    tstat
 }
 
 fn short_long_peak_detector(det: &mut [Detector; 2], peak_height: f32, n: usize) -> Vec<usize> {
@@ -97,33 +104,38 @@ fn create_event(start: usize, end: usize, sums: &[f64]) -> RawEvent {
 
 fn detect_events(raw: &[f64]) -> Vec<RawEvent> {
     let n = raw.len();
-    let mut sums = vec![0.0f64; n + 1];
-    let mut sumsqs = vec![0.0f64; n + 1];
-    for i in 0..n {
-        sums[i + 1] = sums[i] + raw[i];
-        sumsqs[i + 1] = sumsqs[i] + raw[i] * raw[i];
-    }
-    let t1 = compute_tstat(&sums, &sumsqs, n, 3);
-    let t2 = compute_tstat(&sums, &sumsqs, n, 6);
-    let mk = |s, thr, w| Detector { signal: s, threshold: thr, window_length: w, masked_to: 0, peak_pos: DEF_PEAK_POS, peak_value: DEF_PEAK_VAL, valid_peak: false };
-    let mut det = [mk(&t1, 1.4f32, 3), mk(&t2, 9.0f32, 6)];
-    let peaks = short_long_peak_detector(&mut det, 0.2f32, n);
-    let valid: Vec<usize> = peaks.iter().copied().filter(|&p| p > 0 && p < n).collect();
-    let ne = valid.len() + 1;
-    // create_events reads peaks[] positionally (zero-padded array of length n)
-    let peak_at = |i: usize| -> usize { peaks.get(i).copied().unwrap_or(0) };
-    let mut ev = Vec::with_capacity(ne);
-    ev.push(create_event(0, peak_at(0), &sums));
-    for e in 1..ne.saturating_sub(1) {
-        ev.push(create_event(peak_at(e - 1), peak_at(e), &sums));
-    }
-    let last = create_event(peak_at(ne.wrapping_sub(2)), n, &sums);
-    if ne == 1 {
-        ev[0] = last;
-    } else {
-        ev.push(last);
-    }
-    ev
+    DETECT_SCRATCH.with(|cell| {
+        let (sums, sumsqs, t1, t2) = &mut *cell.borrow_mut();
+        sums.clear();
+        sums.resize(n + 1, 0.0f64);
+        sumsqs.clear();
+        sumsqs.resize(n + 1, 0.0f64);
+        for i in 0..n {
+            sums[i + 1] = sums[i] + raw[i];
+            sumsqs[i + 1] = sumsqs[i] + raw[i] * raw[i];
+        }
+        compute_tstat_into(sums, sumsqs, n, 3, t1);
+        compute_tstat_into(sums, sumsqs, n, 6, t2);
+        let mk = |s, thr, w| Detector { signal: s, threshold: thr, window_length: w, masked_to: 0, peak_pos: DEF_PEAK_POS, peak_value: DEF_PEAK_VAL, valid_peak: false };
+        let mut det = [mk(t1.as_slice(), 1.4f32, 3), mk(t2.as_slice(), 9.0f32, 6)];
+        let peaks = short_long_peak_detector(&mut det, 0.2f32, n);
+        let valid_count = peaks.iter().filter(|&&p| p > 0 && p < n).count();
+        let ne = valid_count + 1;
+        // create_events reads peaks[] positionally (zero-padded array of length n)
+        let peak_at = |i: usize| -> usize { peaks.get(i).copied().unwrap_or(0) };
+        let mut ev = Vec::with_capacity(ne);
+        ev.push(create_event(0, peak_at(0), sums));
+        for e in 1..ne.saturating_sub(1) {
+            ev.push(create_event(peak_at(e - 1), peak_at(e), sums));
+        }
+        let last = create_event(peak_at(ne.wrapping_sub(2)), n, sums);
+        if ne == 1 {
+            ev[0] = last;
+        } else {
+            ev.push(last);
+        }
+        ev
+    })
 }
 
 /// log(1 / sqrt(2 pi)) in single precision, as the emission formula uses it.
@@ -163,41 +175,77 @@ fn estimate_scaling_theil_sen(signals: &[f64], ranks: &[u32], s: PoreParameters,
         skip = effective / max_points;
         num_points = max_points;
     }
-    let mut x = Vec::with_capacity(num_points);
-    let mut y = Vec::with_capacity(num_points);
-    let mut i = trim;
-    for _ in 0..num_points {
-        x.push((signals[i] - s.shift) / s.scale);
-        y.push(model[ranks[i] as usize].0);
-        i += skip;
-    }
-    let mut slopes = Vec::with_capacity(x.len() * x.len() / 2);
-    for i in 0..x.len() {
-        for j in i + 1..x.len() {
-            slopes.push((y[i] - y[j]) / (x[i] - x[j]));
+    THEIL_SEN_SCRATCH.with(|cell| {
+        let (x, y, slopes, intercepts) = &mut *cell.borrow_mut();
+        x.clear();
+        y.clear();
+        x.reserve(num_points);
+        y.reserve(num_points);
+        let mut i = trim;
+        for _ in 0..num_points {
+            x.push((signals[i] - s.shift) / s.scale);
+            y.push(model[ranks[i] as usize].0);
+            i += skip;
         }
-    }
-    let mid = slopes.len() / 2;
-    let slope_median = sorted_nth_f64(&mut slopes, mid);
-    let mut intercepts: Vec<f64> = (0..x.len()).map(|i| y[i] - slope_median * x[i]).collect();
-    let mid = intercepts.len() / 2;
-    let intercept_median = sorted_nth_f64(&mut intercepts, mid);
-    let fail = PoreParameters { shift: -1.0, scale: -1.0, events_per_base: 0.0 };
-    if slope_median == 0.0 || !slope_median.is_finite() || !intercept_median.is_finite() {
-        return fail;
-    }
-    let scale_corr = 1.0 / slope_median;
-    let shift_corr = -intercept_median / slope_median;
-    let (shift, scale) = (s.shift + shift_corr * s.scale, s.scale * scale_corr);
-    if !shift.is_finite() || !scale.is_finite() || scale == 0.0 {
-        return fail;
-    }
-    PoreParameters { shift, scale, events_per_base: 0.0 }
+        slopes.clear();
+        slopes.reserve(x.len() * x.len() / 2);
+        for i in 0..x.len() {
+            let (xi, yi) = (x[i], y[i]);
+            for j in i + 1..x.len() {
+                slopes.push((yi - y[j]) / (xi - x[j]));
+            }
+        }
+        let fail = PoreParameters { shift: -1.0, scale: -1.0, events_per_base: 0.0 };
+        if slopes.is_empty() {
+            return fail;
+        }
+        let mid = slopes.len() / 2;
+        let slope_median = sorted_nth_f64(slopes, mid);
+        intercepts.clear();
+        intercepts.extend((0..x.len()).map(|i| y[i] - slope_median * x[i]));
+        let mid = intercepts.len() / 2;
+        let intercept_median = sorted_nth_f64(intercepts, mid);
+        if slope_median == 0.0 || !slope_median.is_finite() || !intercept_median.is_finite() {
+            return fail;
+        }
+        let scale_corr = 1.0 / slope_median;
+        let shift_corr = -intercept_median / slope_median;
+        let (shift, scale) = (s.shift + shift_corr * s.scale, s.scale * scale_corr);
+        if !shift.is_finite() || !scale.is_finite() || scale == 0.0 {
+            return fail;
+        }
+        PoreParameters { shift, scale, events_per_base: 0.0 }
+    })
+}
+
+#[derive(Default)]
+struct BandScratch {
+    trace: Vec<u8>,
+    ll: Vec<(i64, i64)>,
+    means: Vec<f64>,
+    xs: Vec<f64>,
+    xs_rev: Vec<f64>,
+    mus: Vec<f64>,
+    sigmas: Vec<f64>,
+    k0s: Vec<f64>,
+    last_kmer: Vec<f32>,
 }
 
 thread_local! {
-    /// The banded alignment's trace matrix and band corners, kept between reads so each read does not allocate them.
-    static BAND_SCRATCH: std::cell::Cell<(Vec<u8>, Vec<(i64, i64)>)> = const { std::cell::Cell::new((Vec::new(), Vec::new())) };
+    /// Banded alignment working buffers, reused across reads per thread.
+    static BAND_SCRATCH: std::cell::Cell<BandScratch> = const {
+        std::cell::Cell::new(BandScratch {
+            trace: Vec::new(),
+            ll: Vec::new(),
+            means: Vec::new(),
+            xs: Vec::new(),
+            xs_rev: Vec::new(),
+            mus: Vec::new(),
+            sigmas: Vec::new(),
+            k0s: Vec::new(),
+            last_kmer: Vec::new(),
+        })
+    };
 }
 
 const FROM_D: u8 = 0;
@@ -211,7 +259,7 @@ const FROM_L: u8 = 2;
 /// for operation, so scores and trace are bit-identical to filling one cell at a time.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn fill_band(out: &mut [f32], trace: &mut [u8], diag: &[f32], up: &[f32], left: &[f32], x: &[f64], mu: &[f64], sigma: &[f64], k0: &[f64], lp: (f64, f64, f64)) {
+fn fill_band_impl(out: &mut [f32], trace: &mut [u8], diag: &[f32], up: &[f32], left: &[f32], x: &[f64], mu: &[f64], sigma: &[f64], k0: &[f64], lp: (f64, f64, f64)) {
     let n = out.len();
     let (trace, diag, up, left, x, mu, sigma, k0) = (&mut trace[..n], &diag[..n], &up[..n], &left[..n], &x[..n], &mu[..n], &sigma[..n], &k0[..n]);
     let (lp_step, lp_stay, lp_skip) = lp;
@@ -232,11 +280,37 @@ fn fill_band(out: &mut [f32], trace: &mut [u8], diag: &[f32], up: &[f32], left: 
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fill_band_avx2(out: &mut [f32], trace: &mut [u8], diag: &[f32], up: &[f32], left: &[f32], x: &[f64], mu: &[f64], sigma: &[f64], k0: &[f64], lp: (f64, f64, f64)) {
+    fill_band_impl(out, trace, diag, up, left, x, mu, sigma, k0, lp);
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn fill_band(out: &mut [f32], trace: &mut [u8], diag: &[f32], up: &[f32], left: &[f32], x: &[f64], mu: &[f64], sigma: &[f64], k0: &[f64], lp: (f64, f64, f64)) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            unsafe {
+                fill_band_avx2(out, trace, diag, up, left, x, mu, sigma, k0, lp);
+            }
+            return;
+        }
+    }
+    fill_band_impl(out, trace, diag, up, left, x, mu, sigma, k0, lp);
+}
+
 /// Adapted from nanopolish (MIT). Returns (cleaned signal means, cleaned reference k-mer ranks).
-fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_ref: &[u32], model: &PoreModel) -> (Vec<f64>, Vec<u32>) {
+fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_ref: &[u32], model: &PoreModel, model_k0: &[f64]) -> (Vec<f64>, Vec<u32>) {
     let cfg = config();
     let k = cfg.kmer_len;
     let n_events = r.events.len();
+    if n_events == 0 || r.basecall.len() < k || !r.scalings.scale.is_finite() || r.scalings.scale == 0.0 || !r.scalings.shift.is_finite() {
+        r.event_alignment.clear();
+        return (Vec::new(), Vec::new());
+    }
     let n_kmers = r.basecall.len() - k + 1;
     let bandwidth = cfg.banded.bandwidth as i64;
     let half = bandwidth / 2;
@@ -250,52 +324,59 @@ fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_r
     let n_cols = n_kmers + 1;
     let n_bands = n_rows + n_cols;
     let bw = bandwidth as usize;
-    // Scores are needed only for the two bands before the one being filled, so three rows are kept and reused in turn
-    // (`cur` is the band being filled, `prev1` and `prev2` the two before it). The scan for the best end point reads one more cell per event, the one against the
-    // last k-mer; `last_kmer` keeps those. The trace and the band corners are needed whole, in memory kept per thread.
-    // A row holds its band's cell `off` at index off + 1, between two cells that stay -inf: a neighbour one place outside
-    // the band then reads -inf, as a cell outside its band must, without a range check.
     let (mut cur, mut prev1, mut prev2) = (vec![f32::NEG_INFINITY; bw + 2], vec![f32::NEG_INFINITY; bw + 2], vec![f32::NEG_INFINITY; bw + 2]);
-    let mut last_kmer = vec![f32::NEG_INFINITY; n_events];
-    let (mut trace, mut ll) = BAND_SCRATCH.with(|c| c.take());
-    trace.clear();
-    trace.resize(n_bands * bw, 0u8);
-    // lower-left (event_idx, kmer_idx) of each band
-    ll.clear();
-    ll.resize(n_bands, (0i64, 0i64));
-    ll[0] = (half - 1, -1 - half);
-    ll[1] = (ll[0].0 + 1, ll[0].1);
+    let mut sc = BAND_SCRATCH.with(|c| c.take());
+    sc.last_kmer.clear();
+    sc.last_kmer.resize(n_events, f32::NEG_INFINITY);
+    sc.trace.clear();
+    sc.trace.resize(n_bands * bw, 0u8);
+    sc.ll.clear();
+    sc.ll.resize(n_bands, (0i64, 0i64));
+    sc.ll[0] = (half - 1, -1 - half);
+    sc.ll[1] = (sc.ll[0].0 + 1, sc.ll[0].1);
     let valid = |o: i64| o >= 0 && o < bandwidth;
-    let start_off = -1 - ll[0].1;
+    let start_off = -1 - sc.ll[0].1;
     prev2[start_off as usize + 1] = 0.0;
-    let first_trim = ll[1].0;
+    let first_trim = sc.ll[1].0;
     prev1[first_trim as usize + 1] = lp_trim as f32;
-    trace[bw + first_trim as usize] = FROM_U;
+    sc.trace[bw + first_trim as usize] = FROM_U;
 
     let shift = r.scalings.shift;
     let scale = r.scalings.scale;
-    let means: Vec<f64> = r.events.iter().map(|e| e.mean).collect();
-    // log_probability_match's per-event and per-k-mer terms, worked out once instead of in every cell: the rescaled event
-    // mean, and each k-mer's (mu, sigma, eln(sigma)). A negative sigma makes eln panic, so then every cell calls
-    // log_probability_match as before and the panic comes where it always did.
-    let xs: Vec<f64> = means.iter().map(|&m| (m - shift) / scale).collect();
+    sc.means.clear();
+    sc.means.extend(r.events.iter().map(|e| e.mean));
+    sc.xs.clear();
+    sc.xs.extend(sc.means.iter().map(|&m| (m - shift) / scale));
     let precomputed = ranks_query.iter().all(|&rank| !(model[rank as usize].1 < 0.0));
-    let kmers: Vec<(f64, f64, f64)> = if precomputed {
-        ranks_query.iter().map(|&rank| { let (mu, sigma) = model[rank as usize]; (mu, sigma, crate::probability::eln(sigma)) }).collect()
-    } else {
-        Vec::new()
-    };
-    let c0 = log_inv_sqrt_2pi();
-    // The same terms as one slice each, for fill_band. Along a band the event index falls as the k-mer index rises, so
-    // the event means are kept reversed: both then run forwards.
-    let xs_rev: Vec<f64> = xs.iter().rev().copied().collect();
-    let mus: Vec<f64> = kmers.iter().map(|k| k.0).collect();
-    let sigmas: Vec<f64> = kmers.iter().map(|k| k.1).collect();
-    let k0s: Vec<f64> = kmers.iter().map(|k| c0 as f64 - k.2).collect();
+    sc.xs_rev.clear();
+    sc.xs_rev.extend(sc.xs.iter().rev().copied());
+    sc.mus.clear();
+    sc.sigmas.clear();
+    sc.k0s.clear();
+    if precomputed {
+        sc.mus.reserve(ranks_query.len());
+        sc.sigmas.reserve(ranks_query.len());
+        sc.k0s.reserve(ranks_query.len());
+        for &rank in ranks_query {
+            let (mu, sigma) = model[rank as usize];
+            sc.mus.push(mu);
+            sc.sigmas.push(sigma);
+            sc.k0s.push(model_k0[rank as usize]);
+        }
+    }
+    let trace = &mut sc.trace;
+    let ll = &mut sc.ll;
+    let last_kmer = &mut sc.last_kmer;
+    let means = &sc.means;
+    let xs = &sc.xs;
+    let xs_rev = &sc.xs_rev;
+    let mus = &sc.mus;
+    let sigmas = &sc.sigmas;
+    let k0s = &sc.k0s;
     let emission = |ei: usize, ki: usize| -> f32 {
         if precomputed {
-            let (mu, sigma, ln_sigma) = kmers[ki];
-            log_emission(xs[ei], mu, sigma, ln_sigma, c0)
+            let a = ((xs[ei] - mus[ki]) / sigmas[ki]) as f32;
+            (k0s[ki] + (-0.5f32 * a * a) as f64) as f32
         } else {
             log_probability_match(model, ranks_query[ki], means[ei], shift, scale)
         }
@@ -373,6 +454,11 @@ fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_r
             cur_e = e as i64;
         }
     }
+    if !max_score.is_finite() {
+        r.event_alignment.clear();
+        BAND_SCRATCH.with(|c| c.set(sc));
+        return (Vec::new(), Vec::new());
+    }
 
     r.event_alignment.reserve(n_events);
     let mut cur_gap = 0i32;
@@ -386,6 +472,11 @@ fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_r
         n_aligned += 1.0;
         let b = (cur_e + 1 + cur_k + 1) as usize;
         let off = ll[b].0 - cur_e;
+        if off < 0 || off >= bandwidth {
+            r.event_alignment.clear();
+            BAND_SCRATCH.with(|c| c.set(sc));
+            return (Vec::new(), Vec::new());
+        }
         let from = trace[b * bw + off as usize];
         if from == FROM_D {
             signal_buffer.push(means[cur_e as usize]);
@@ -418,7 +509,7 @@ fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_r
     } else if cleaned_signals.len() < 100 || cleaned_ranks.len() < 100 {
         r.event_alignment.clear();
     }
-    BAND_SCRATCH.with(|c| c.set((trace, ll)));
+    BAND_SCRATCH.with(|c| c.set(sc));
     (cleaned_signals, cleaned_ranks)
 }
 
@@ -446,7 +537,11 @@ fn linear_regression(x: &[f64], y: &[f64]) -> (f64, f64) {
 
 pub fn normalise_events(r: &mut Read, use_fit_pore_model: bool) {
     let cfg = config();
-    let model = if use_fit_pore_model { &cfg.unlabelled_model } else { &cfg.pore_model };
+    let (model, model_k0) = if use_fit_pore_model {
+        (&cfg.unlabelled_model, cfg.unlabelled_model_k0.as_slice())
+    } else {
+        (&cfg.pore_model, cfg.pore_model_k0.as_slice())
+    };
     if r.raw.is_empty() {
         r.event_alignment.clear();
         return;
@@ -468,10 +563,17 @@ pub fn normalise_events(r: &mut Read, use_fit_pore_model: bool) {
         }
     }
     let k = cfg.kmer_len;
+    if event_means.is_empty() || r.basecall.len() <= k || r.reference_seq.len() < k {
+        r.event_alignment.clear();
+        return;
+    }
     let ranks_query = kmer_ranks(&r.basecall, k);
     let ranks_ref = kmer_ranks(&r.reference_seq, k);
     r.scalings = estimate_scaling_quantiles(&event_means, &ranks_ref, model);
-    let (sig, ranks) = adaptive_banded_simple_event_align(r, &ranks_query, &ranks_ref, model);
+    let (sig, ranks) = adaptive_banded_simple_event_align(r, &ranks_query, &ranks_ref, model, model_k0);
+    if r.event_alignment.is_empty() {
+        return;
+    }
     r.scalings = estimate_scaling_theil_sen(&sig, &ranks, r.scalings, model);
     let sc = r.scalings;
     if sc.shift == -1.0 || !sc.shift.is_finite() || !sc.scale.is_finite() || sc.scale == 0.0 {

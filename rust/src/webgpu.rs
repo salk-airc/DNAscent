@@ -6,6 +6,8 @@ use crate::gpu::{Backend, Res, ROWS};
 use std::collections::HashMap;
 
 const WGSL: &str = include_str!("kernels.wgsl");
+// kernels.wgsl hardcodes CORE = ROWS * 20, RES = ROWS * 21, VALID = ROWS * 22
+const _: () = assert!(ROWS == 65536);
 const KERNELS: [&str; 4] = ["gru_embed", "dwconv", "dense_softmax", "conv"];
 const GRU: usize = 0;
 const DW: usize = 1;
@@ -72,6 +74,8 @@ pub struct Device {
     dense_w: u32,
     dense_b: u32,
     list: Vec<Dispatch>,
+    valid_u32: Vec<u32>,
+    params_buf: Vec<u8>,
 }
 
 fn bytes<T>(v: &[T]) -> &[u8] {
@@ -218,11 +222,16 @@ impl Device {
             dense_w,
             dense_b,
             list: Vec::new(),
+            valid_u32: Vec::with_capacity(ROWS),
+            params_buf: Vec::new(),
         })
     }
 
     /// A kernel over `n` items in 256-wide workgroups, as a 2D grid within the 65535-per-dimension limit.
     fn flat(&mut self, kernel: usize, src: usize, dst: usize, n: usize, p: [u32; 8]) {
+        if n == 0 {
+            return;
+        }
         let g = n.div_ceil(256);
         let gx = g.min(65535);
         self.list.push(Dispatch { kernel, src, dst, groups: (gx as u32, g.div_ceil(gx) as u32), p });
@@ -300,21 +309,23 @@ impl Device {
 
 impl Backend for Device {
     fn run(&mut self, rows: usize, sig: &[f32], core: &[i32], res: &[i32], valid: &[u8], out: &mut [f32]) -> Res {
-        let valid: Vec<u32> = valid.iter().map(|&v| v as u32).collect();
+        self.valid_u32.clear();
+        self.valid_u32.extend(valid.iter().map(|&v| v as u32));
         self.queue.write_buffer(&self.inp, 0, bytes(sig));
         self.queue.write_buffer(&self.inp, (ROWS * RAWDEPTH * 4) as u64, bytes(core));
         self.queue.write_buffer(&self.inp, (ROWS * (RAWDEPTH + 1) * 4) as u64, bytes(res));
-        self.queue.write_buffer(&self.inp, (ROWS * (RAWDEPTH + 2) * 4) as u64, bytes(&valid));
+        self.queue.write_buffer(&self.inp, (ROWS * (RAWDEPTH + 2) * 4) as u64, bytes(&self.valid_u32));
         self.list.clear();
         self.forward(rows);
         let list = std::mem::take(&mut self.list);
         assert!(list.len() <= SLOTS);
-        let mut params = vec![0u8; list.len() * self.slot];
+        self.params_buf.clear();
+        self.params_buf.resize(list.len() * self.slot, 0u8);
         for (i, d) in list.iter().enumerate() {
-            params[i * self.slot..i * self.slot + 32].copy_from_slice(bytes(&d.p));
+            self.params_buf[i * self.slot..i * self.slot + 32].copy_from_slice(bytes(&d.p));
             self.group(d.src, d.dst);
         }
-        self.queue.write_buffer(&self.params, 0, &params);
+        self.queue.write_buffer(&self.params, 0, &self.params_buf);
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
@@ -336,7 +347,13 @@ impl Backend for Device {
         rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("{}: {e}", self.name))?;
         {
             let view = self.staging.get_mapped_range(0..n).map_err(|e| format!("{}: {e}", self.name))?;
-            out.copy_from_slice(unsafe { std::slice::from_raw_parts(view.as_ptr() as *const f32, rows * 3) });
+            if (view.as_ptr() as usize) % std::mem::align_of::<f32>() == 0 {
+                out.copy_from_slice(unsafe { std::slice::from_raw_parts(view.as_ptr() as *const f32, rows * 3) });
+            } else {
+                for (dst, chunk) in out.iter_mut().zip(view.chunks_exact(4)) {
+                    *dst = f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                }
+            }
         }
         self.staging.unmap();
         Ok(())

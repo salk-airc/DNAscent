@@ -10,12 +10,15 @@ Usage: compare_detect.py A.detect B.detect [tol]
 import json, sys
 
 def load(p):
-    reads, cur = {}, None
+    reads, counts, cur = {}, {}, None
     for line in open(p):
         if line.startswith('#'):
             continue
         if line.startswith('>'):
-            cur = line.split()[0][1:]
+            rid = line.split()[0][1:]
+            idx = counts.get(rid, 0)
+            counts[rid] = idx + 1
+            cur = (rid, idx)
             reads[cur] = [line.rstrip('\n'), []]
         else:
             reads[cur][1].append(line.rstrip('\n').split('\t'))

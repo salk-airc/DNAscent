@@ -78,7 +78,7 @@ fn parse_args(argv: &[String]) -> Args {
         match flag {
             "-b" | "--bam" => a.bam = val(),
             "-r" | "--reference" => a.reference = val(),
-            "-t" | "--threads" => a.threads = stoi(&val()) as usize,
+            "-t" | "--threads" => a.threads = stoi(&val()).max(1) as usize,
             "-q" | "--quality" => {
                 a.min_q = stoi(&val()) as i32;
                 if a.min_q < 0 {
@@ -111,8 +111,11 @@ fn parse_args(argv: &[String]) -> Args {
             }
             "--GPU" => {
                 let s = val();
-                if s.split(',').any(|d| d.len() != 1) {
-                    throw("InvalidDevice", format!("Invalid GPU device ID (expected a single int, or several separated by commas): {s}"));
+                let mut seen = std::collections::HashSet::new();
+                for d in s.split(',') {
+                    if d.is_empty() || !d.bytes().all(|b| b.is_ascii_digit()) || d.parse::<i32>().is_err() || !seen.insert(d) {
+                        throw("InvalidDevice", format!("Invalid GPU device ID (expected non-negative int or comma-separated unique ints): {s}"));
+                    }
                 }
                 a.gpu = Some(s);
             }
@@ -304,7 +307,7 @@ pub fn ll_across_read(r: &mut Read, window: usize) {
                 j += 1;
             }
         }
-        if ev.len() < 2 * window - k {
+        if ev.len() < 2 * window - k || pos_q < k / 2 {
             continue;
         }
         let mut kmer_query = r.basecall[pos_q - k / 2..(pos_q - k / 2 + k).min(r.basecall.len())].to_vec();
@@ -334,7 +337,7 @@ pub fn ll_across_read(r: &mut Read, window: usize) {
     r.hr_detect_out = out;
 }
 
-pub fn run_cnn(r: &mut Read, model: &Net, human_readable: bool) {
+pub fn run_cnn(r: &mut Read, model: &Net, human_readable: bool, record_ref_calls: bool) {
     let n = r.ref_coord_to_ap.len();
     if n == 0 {
         crate::common::fail("DNAscent: detect.cpp: runCNN: Assertion `sizeSequence > 0' failed.");
@@ -349,36 +352,76 @@ pub fn run_cnn(r: &mut Read, model: &Net, human_readable: bool) {
         sig.extend_from_slice(ap.signal);
         info.push((ap.coord, ap.ref_idx, ap.query_idx, ap.kmer));
     }
-    let out = model.predict(&core, &res, &sig);
-    let mut lines = Vec::new();
+    let out = model.predict_owned(core, res, sig);
     if human_readable {
-        r.hr_detect_out.push_str(&format!(">{} {} {} {} {}\n", r.read_id, r.reference_mapped_to, r.ref_start, r.ref_end, r.strand));
-    }
-    for (p, &(coord, ref_idx, query_idx, kmer)) in info.iter().enumerate() {
-        if kmer[4] != b'T' {
-            continue;
-        }
-        let edu = out[3 * p + 2] as f64;
-        let brdu = out[3 * p + 1] as f64;
-        r.ref_coord_to_calls.insert(coord, (edu, brdu));
-        if human_readable {
-            let km = std::str::from_utf8(&kmer).unwrap();
-            let km = if r.is_reverse { reverse_complement(km) } else { km.to_string() };
-            lines.push(format!("{}\t{}\t{}\t{}", coord, fmt_f(edu), fmt_f(brdu), km));
-        } else if !r.ref_to_del.at(ref_idx as usize) {
-            r.query_index_to_calls.insert(query_idx, (edu, brdu));
-        }
-    }
-    if human_readable {
+        use std::fmt::Write as _;
+        r.hr_detect_out.reserve(n * 10 + 96);
+        let _ = writeln!(r.hr_detect_out, ">{} {} {} {} {}", r.read_id, r.reference_mapped_to, r.ref_start, r.ref_end, r.strand);
+        let emit = |out_str: &mut String, coord: u32, edu: f64, brdu: f64, kmer: &[u8; 9], is_rev: bool| {
+            let mut rev = [0u8; 9];
+            let km_bytes: &[u8] = if is_rev {
+                for i in 0..9 {
+                    rev[i] = match kmer[8 - i] {
+                        b'A' => b'T',
+                        b'T' => b'A',
+                        b'G' => b'C',
+                        b'C' => b'G',
+                        b'a' => b't',
+                        b't' => b'a',
+                        b'g' => b'c',
+                        b'c' => b'g',
+                        b => b,
+                    };
+                }
+                &rev
+            } else {
+                kmer
+            };
+            let km = std::str::from_utf8(km_bytes).unwrap();
+            let _ = writeln!(out_str, "{coord}\t{edu:.6}\t{brdu:.6}\t{km}");
+        };
         if r.is_reverse {
-            lines.reverse();
-        }
-        for l in lines {
-            r.hr_detect_out.push_str(&l);
-            r.hr_detect_out.push('\n');
+            for p in (0..info.len()).rev() {
+                let (coord, _, _, kmer) = info[p];
+                if kmer[4] != b'T' {
+                    continue;
+                }
+                let edu = out[3 * p + 2] as f64;
+                let brdu = out[3 * p + 1] as f64;
+                if record_ref_calls {
+                    r.ref_coord_to_calls.insert(coord, (edu, brdu));
+                }
+                emit(&mut r.hr_detect_out, coord, edu, brdu, &kmer, true);
+            }
+        } else {
+            for (p, &(coord, _, _, kmer)) in info.iter().enumerate() {
+                if kmer[4] != b'T' {
+                    continue;
+                }
+                let edu = out[3 * p + 2] as f64;
+                let brdu = out[3 * p + 1] as f64;
+                if record_ref_calls {
+                    r.ref_coord_to_calls.insert(coord, (edu, brdu));
+                }
+                emit(&mut r.hr_detect_out, coord, edu, brdu, &kmer, false);
+            }
         }
     } else {
-        r.write_mod_bam_tag();
+        for (p, &(coord, ref_idx, query_idx, kmer)) in info.iter().enumerate() {
+            if kmer[4] != b'T' {
+                continue;
+            }
+            let edu = out[3 * p + 2] as f64;
+            let brdu = out[3 * p + 1] as f64;
+            if record_ref_calls {
+                r.ref_coord_to_calls.insert(coord, (edu, brdu));
+            } else if !r.ref_to_del.at(ref_idx as usize) {
+                r.query_index_to_calls.insert(query_idx, (edu, brdu));
+            }
+        }
+        if !record_ref_calls {
+            r.write_mod_bam_tag();
+        }
     }
 }
 
@@ -393,7 +436,8 @@ pub fn load_signal(r: &mut Read) {
 enum Outcome {
     Missing(String),
     Failed,
-    Done(Box<Read>),
+    DoneText(String),
+    DoneBam(Box<bam::Record>),
 }
 
 /// Records that pass -q/-l and have a sequence (the C++ buffer filter).
@@ -438,14 +482,19 @@ fn process(rec: bam::Record, names: &[String], index: &HashMap<String, IndexEntr
     }
     if a.use_hmm {
         ll_across_read(&mut r, 12);
+        Outcome::DoneText(r.hr_detect_out)
     } else {
         eventalign(&mut r, config().window_length_align, false);
         if !r.qc_passed {
             return Outcome::Failed;
         }
-        run_cnn(&mut r, model.unwrap(), a.human_readable);
+        run_cnn(&mut r, model.unwrap(), a.human_readable, false);
+        if a.human_readable {
+            Outcome::DoneText(r.hr_detect_out)
+        } else {
+            Outcome::DoneBam(Box::new(r.record))
+        }
     }
-    Outcome::Done(Box::new(r))
 }
 
 pub fn open_log(output: &str, suffix: &str) -> std::fs::File {
@@ -467,7 +516,10 @@ pub fn detect_main(argv: &[String]) -> i32 {
     let reference = import_reference_pfasta(&a.reference);
 
     print!("Opening bam file... ");
-    let reader = bam::Reader::from_path(&a.bam).unwrap_or_else(|_| throw("IOerror", format!("Could not open file: {}", a.bam)));
+    let mut reader = bam::Reader::from_path(&a.bam).unwrap_or_else(|_| throw("IOerror", format!("Could not open file: {}", a.bam)));
+    if a.threads > 1 {
+        let _ = reader.set_threads(a.threads.min(4));
+    }
     let hdr = reader.header().clone();
     println!("ok.");
 
@@ -477,14 +529,18 @@ pub fn detect_main(argv: &[String]) -> i32 {
     }
     let mut out = if a.human_readable {
         let f = std::fs::File::create(&a.output).unwrap_or_else(|_| throw("IOerror", format!("Could not open file: {}", a.output)));
-        let mut w = std::io::BufWriter::new(f);
+        let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
         // the device the model is on, which is the CPU when --GPU was given but the device could not be used
         let compute = if matches!(model, Some(Net::Gpu(_))) { "GPU" } else { "CPU" };
         w.write_all(header(&a, compute).as_bytes()).unwrap();
         Out::Text(w)
     } else {
         let h = bam::Header::from_template(&hdr);
-        Out::Bam(bam::Writer::from_path(&a.output, &h, bam::Format::Bam).unwrap_or_else(|_| throw("IOerror", format!("Could not open file: {}", a.output))))
+        let mut w = bam::Writer::from_path(&a.output, &h, bam::Format::Bam).unwrap_or_else(|_| throw("IOerror", format!("Could not open file: {}", a.output)));
+        if a.threads > 1 {
+            let _ = w.set_threads(a.threads.min(4));
+        }
+        Out::Bam(w)
     };
     let mut log = open_log(&a.output, ".detect.log");
 
@@ -499,14 +555,18 @@ pub fn detect_main(argv: &[String]) -> i32 {
         match o {
             Outcome::Missing(id) => writeln!(log, "ReadID {id} missing from index. Skipping.").unwrap(),
             Outcome::Failed => failed += 1,
-            Outcome::Done(r) => match &mut out {
-                Out::Text(w) => w.write_all(r.hr_detect_out.as_bytes()).unwrap(),
-                Out::Bam(w) => {
-                    if w.write(&r.record).is_err() {
+            Outcome::DoneText(text) => {
+                if let Out::Text(w) = &mut out {
+                    w.write_all(text.as_bytes()).unwrap();
+                }
+            }
+            Outcome::DoneBam(rec) => {
+                if let Out::Bam(w) = &mut out {
+                    if w.write(&rec).is_err() {
                         throw("BamWriteError", format!("Write error on filename: {}", a.output));
                     }
                 }
-            },
+            }
         }
         pb.display(prog, failed);
     });

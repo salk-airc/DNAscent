@@ -61,15 +61,18 @@ pub fn parse(argv: &[String], help: &str, extra: &[&str]) -> RunArgs {
         match flag {
             "-b" | "--bam" => a.bam = v,
             "-r" | "--reference" => a.reference = v,
-            "-t" | "--threads" => a.threads = (stoi(&v) as usize).max(1),
+            "-t" | "--threads" => a.threads = stoi(&v).max(1) as usize,
             "-q" | "--quality" => a.min_q = stoi(&v) as i32,
             "-l" | "--length" => a.min_l = stoi(&v) as i32,
             "-i" | "--index" => a.index = v,
             "-o" | "--output" => a.output = v,
             "-m" | "--maxReads" => a.max_reads = Some(stoi(&v) as i32),
             _ => {
-                if v.len() > 1 {
-                    throw("InvalidDevice", format!("Invalid GPU device ID (expected single int): {v}"));
+                let mut seen = std::collections::HashSet::new();
+                for d in v.split(',') {
+                    if d.is_empty() || !d.bytes().all(|b| b.is_ascii_digit()) || d.parse::<i32>().is_err() || !seen.insert(d) {
+                        throw("InvalidDevice", format!("Invalid GPU device ID (expected non-negative int or comma-separated unique ints): {v}"));
+                    }
                 }
                 a.gpu = Some(v);
             }

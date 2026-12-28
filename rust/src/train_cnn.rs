@@ -29,20 +29,30 @@ Please submit bug reports to GitHub Issues (https://github.com/MBoemo/DNAscent/i
 pub fn train_cnn_main(argv: &[String]) -> i32 {
     let a = crate::runargs::parse(argv, HELP, &["--HMM", "--GPU"]);
     let index = crate::data_io::parse_index(&a.index);
-    let model = Net::load(&format!("{}{}", exe_path(), config().fn_dnn_model), a.gpu.as_deref());
+    let model = if a.use_hmm { None } else { Some(Net::load(&format!("{}{}", exe_path(), config().fn_dnn_model), a.gpu.as_deref())) };
     let reference = crate::data_io::import_reference_pfasta(&a.reference);
     let f = std::fs::File::create(&a.output).unwrap_or_else(|_| crate::common::throw("IOerror", format!("Could not open file: {}", a.output)));
     let mut out = std::io::BufWriter::new(f);
     print!("Opening bam file... ");
     let reader = rust_htslib::bam::Reader::from_path(&a.bam).unwrap_or_else(|_| crate::common::throw("IOerror", format!("Could not open file: {}", a.bam)));
     println!("ok.");
-    let _log = open_log(&a.output, ".trainCNN.log");
-    let total = crate::hts::count_records(&a.bam, a.min_q, a.min_l);
+    let mut log = open_log(&a.output, ".trainCNN.log");
+    let mut total = crate::hts::count_records(&a.bam, a.min_q, a.min_l);
+    let cap = a.max_reads.map(|m| {
+        let m = m.max(0) as usize;
+        total = total.min(m as u32);
+        m
+    });
     let pb = crate::common::ProgressBar::new(total, true);
     let names = target_names(rust_htslib::bam::Read::header(&reader));
+    let model_ref = model.as_ref();
     let (mut prog, mut failed) = (0u32, 0u32);
+    let records = passing_records(reader, a.min_q, a.min_l).take(cap.unwrap_or(usize::MAX));
     let work = |rec| {
         let mut r = Read::new(rec, &names, &index, &reference);
+        if r.ref_mismatch {
+            crate::detect::ref_mismatch_exit(&r);
+        }
         if r.missing {
             return Outcome::Missing(r.read_id);
         }
@@ -51,24 +61,27 @@ pub fn train_cnn_main(argv: &[String]) -> i32 {
         if r.event_alignment.is_empty() {
             return Outcome::Failed;
         }
-        eventalign(&mut r, config().window_length_align, false);
         if a.use_hmm {
             ll_across_read(&mut r, 12);
         } else {
-            run_cnn(&mut r, &model, true);
+            eventalign(&mut r, config().window_length_align, false);
+            if !r.qc_passed {
+                return Outcome::Failed;
+            }
+            run_cnn(&mut r, model_ref.unwrap(), false, true);
         }
         eventalign(&mut r, config().window_length_align, true);
         if !r.qc_passed {
             return Outcome::Failed;
         }
-        Outcome::Done(Box::new(r))
+        Outcome::DoneText(r.hr_eventalign_out)
     };
-    crate::pipeline::run_ordered(a.threads, passing_records(reader, a.min_q, a.min_l), work, |o| {
+    crate::pipeline::run_ordered(a.threads, records, work, |o| {
         prog += 1;
         match o {
-            Outcome::Missing(id) => eprintln!("ReadID {id} missing from index. Skipping."),
+            Outcome::Missing(id) => writeln!(log, "ReadID {id} missing from index. Skipping.").unwrap(),
             Outcome::Failed => failed += 1,
-            Outcome::Done(r) => out.write_all(r.hr_eventalign_out.as_bytes()).unwrap(),
+            Outcome::DoneText(text) => out.write_all(text.as_bytes()).unwrap(),
         }
         pb.display(prog, failed);
     });
