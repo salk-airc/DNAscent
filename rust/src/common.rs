@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::time::Instant;
 
-pub const VERSION: &str = "4.2.1";
+pub const VERSION: &str = "5.0.0";
 
 pub fn show_version(_args: &[String]) -> i32 {
     println!("Version: {VERSION}");
@@ -168,34 +168,72 @@ pub fn stoi(s: &str) -> i64 {
     t[..end].parse().unwrap_or_else(|_| fail("terminate called after throwing an instance of 'std::out_of_range'\n  what():  stoi"))
 }
 
-pub fn stod(s: &str) -> f64 {
-    let t = s.trim_start();
-    // longest prefix that parses as a float
-    let mut best = None;
-    for end in (1..=t.len()).rev() {
-        if !t.is_char_boundary(end) {
-            continue;
-        }
-        if let Ok(v) = t[..end].parse::<f64>() {
-            best = Some(v);
-            break;
+/// Parses a leading floating-point prefix in O(L) time (C++ std::stod / atof semantics).
+fn float_prefix_end(t: &str) -> usize {
+    let b = t.as_bytes();
+    let mut i = 0;
+    if i < b.len() && matches!(b[i], b'+' | b'-') {
+        i += 1;
+    }
+    let start_digits = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
         }
     }
-    best.unwrap_or_else(|| fail("terminate called after throwing an instance of 'std::invalid_argument'\n  what():  stod"))
+    if i == start_digits || (i == start_digits + 1 && b[start_digits] == b'.') {
+        // Check nan / inf
+        let rest = t[start_digits..].as_bytes();
+        if rest.len() >= 3 && (rest[..3].eq_ignore_ascii_case(b"nan") || rest[..3].eq_ignore_ascii_case(b"inf")) {
+            let mut end = start_digits + 3;
+            if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case(b"infinity") {
+                end = start_digits + 8;
+            }
+            return end;
+        }
+        return 0;
+    }
+    if i < b.len() && matches!(b[i], b'e' | b'E') {
+        let save = i;
+        i += 1;
+        if i < b.len() && matches!(b[i], b'+' | b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            i = save;
+        }
+    }
+    i
+}
+
+pub fn stod(s: &str) -> f64 {
+    let t = s.trim_start();
+    let end = float_prefix_end(t);
+    if end > 0 {
+        if let Ok(v) = t[..end].parse::<f64>() {
+            return v;
+        }
+    }
+    fail("terminate called after throwing an instance of 'std::invalid_argument'\n  what():  stod")
 }
 
 /// C atof(): numeric prefix, 0.0 when none.
 pub fn atof(s: &str) -> f64 {
     let t = s.trim_start();
-    for end in (1..=t.len()).rev() {
-        if !t.is_char_boundary(end) {
-            continue;
-        }
-        if let Ok(v) = t[..end].parse::<f64>() {
-            return v;
-        }
+    let end = float_prefix_end(t);
+    if end > 0 {
+        t[..end].parse::<f64>().unwrap_or(0.0)
+    } else {
+        0.0
     }
-    0.0
 }
 
 /// Exact port of libstdc++ std::sort (introsort + final insertion sort). Used wherever a
@@ -443,10 +481,8 @@ pub fn local_time(fmt: &str) -> String {
     }
 }
 
-/// The text perror would print for an io::Error.
+/// Thread-safe error message formatter (replaces non-thread-safe libc::strerror).
+#[allow(dead_code)]
 pub fn strerror(e: &std::io::Error) -> String {
-    match e.raw_os_error() {
-        Some(c) => unsafe { std::ffi::CStr::from_ptr(libc::strerror(c)) }.to_string_lossy().into_owned(),
-        None => e.to_string(),
-    }
+    e.to_string()
 }

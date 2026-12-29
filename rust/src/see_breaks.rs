@@ -8,7 +8,8 @@ use std::io::Write;
 
 const HELP: &str = "seeBreaks: DNAscent executable that detects an elevated frequency of DNA breaks at replication forks.\n\
 To run DNAscent seeBreaks, do:\n   DNAscent seeBreaks -l /path/to/leftForks_DNAscent_forksense.bed -r /path/to/rightForks_DNAscent_forksense.bed -a /path/to/BrdU_DNAscent_forkSense.bed -d /path/to/detectOutput.bam -o /path/to/output.seeBreaks \n\
-Required arguments are:\n  -l,--left                 path to leftForks file from forkSense detect with `bed` extension,\n  -r,--right                path to rightFork file from forkSense detect with `bed` extension,\n  -a,--analogue             path to second pulsed analogue file from forkSense with `bed` extension,\n  -d,--detect               path to output from detect with `detect` or `bam` extension,\n  -o,--output               path to output file or directory for seeBreaks,\n\
+Required arguments are:\n  -l,--left                 path to leftForks file from forkSense detect with `bed` extension,\n  -r,--right                path to rightFork file from forkSense detect with `bed` extension,\n  -a,--analogue             path to second pulsed analogue file from forkSense with `bed` extension,\n  -d,--detect               path to output from detect with `detect` or `bam` extension (or use --manifest),\n  -o,--output               path to output file or directory for seeBreaks,\n\
+Optional arguments are:\n  --manifest <tsv>          lightweight read-span TSV from `detect --manifest` (skips BAM scan),\n  -t,--threads <N>          number of BAM reader threads (default: 4),\n  --loci <bed>              compute per-locus break enrichment over BED intervals (writes <output>.loci.tsv),\n  --legacy                  use 4.2.1 30,000-draw Monte Carlo bootstrap instead of exact censored Kaplan-Meier estimator.\n\
 DNAscent is under active development by the Boemo Group, Department of Pathology, University of Cambridge (https://www.boemogroup.org/).\n\
 Please submit bug reports to GitHub Issues (https://github.com/MBoemo/DNAscent/issues).";
 
@@ -21,16 +22,24 @@ struct Args {
     r_fork: String,
     analogue: String,
     detect: String,
+    manifest: String,
+    loci: String,
     output: String,
     left: bool,
     right: bool,
     analogue_set: bool,
     detect_set: bool,
+    manifest_set: bool,
     output_set: bool,
     human_readable: bool,
+    legacy: bool,
+    threads: usize,
 }
 
 struct Track {
+    chrom: String,
+    s5: i32,
+    s3: i32,
     is_right: bool,
     gap5: i32,
     gap3: i32,
@@ -141,7 +150,7 @@ fn parse_args(argv: &[String]) -> Args {
         println!("{HELP}");
         std::process::exit(0);
     }
-    let mut a = Args::default();
+    let mut a = Args { threads: 4, ..Default::default() };
     let mut i = 1;
     while i < argv.len() {
         let flag = argv[i].as_str();
@@ -154,10 +163,11 @@ fn parse_args(argv: &[String]) -> Args {
         let bed = |s: String| {
             let ext = get_ext(&s);
             if ext != "bed" {
-                throw("InvalidExtension", format!("Output extension should be detect or bam. Received: {ext}"));
+                throw("InvalidExtension", format!("Output extension should be bed. Received: {ext}"));
             }
             s
         };
+        let mut step = 2;
         match flag {
             "-l" | "--left" => {
                 a.l_fork = bed(value());
@@ -185,15 +195,25 @@ fn parse_args(argv: &[String]) -> Args {
                 a.detect = s;
                 a.detect_set = true;
             }
+            "--manifest" => {
+                a.manifest = value();
+                a.manifest_set = true;
+            }
+            "--loci" => a.loci = bed(value()),
+            "-t" | "--threads" => a.threads = stoi(&value()).max(1) as usize,
+            "--legacy" => {
+                a.legacy = true;
+                step = 1;
+            }
             "-o" | "--output" => {
                 a.output = value();
                 a.output_set = true;
             }
             _ => throw("InvalidOption", format!("Invalid option passed: {flag}")),
         }
-        i += 2;
+        i += step;
     }
-    if !a.output_set || !a.analogue_set || !a.detect_set || (!a.left && !a.right) {
+    if !a.output_set || !a.analogue_set || (!a.detect_set && !a.manifest_set) || (!a.left && !a.right) {
         println!("Exiting with error.  Insufficient arguments passed to DNAscent seeBreaks.");
         std::process::exit(1);
     }
@@ -239,7 +259,7 @@ fn progress(prog: usize, out: &mut impl Write) {
 
 fn detect_unpack(path: &str, min_len: i32, v5: &mut Vec<i32>, v3: &mut Vec<i32>, out: &mut impl Write) {
     use std::io::{BufRead, BufReader};
-    let Ok(f) = std::fs::File::open(path) else { return };
+    let f = std::fs::File::open(path).unwrap_or_else(|e| crate::common::fail(format!("seeBreaks: could not open detect file {path}: {e}")));
     let mut reader = BufReader::with_capacity(256 * 1024, f);
     let mut buf = Vec::with_capacity(256);
     let mut prog = 0;
@@ -268,17 +288,38 @@ fn detect_unpack(path: &str, min_len: i32, v5: &mut Vec<i32>, v3: &mut Vec<i32>,
     }
 }
 
-fn bam_unpack(path: &str, min_len: i32, v5: &mut Vec<i32>, v3: &mut Vec<i32>, out: &mut impl Write) {
-    use rust_htslib::bam::Read;
-    if let Err(e) = std::fs::File::open(path) {
-        // the line htslib's sam_open logs before the C++ throws IOerror
-        let _ = out.flush();
-        eprintln!("[E::hts_open_format] Failed to open file \"{path}\" : {}", crate::common::strerror(&e));
-    }
-    let mut reader = crate::hts::open_bam(path);
-    let mut rec = rust_htslib::bam::Record::new();
+fn manifest_unpack(path: &str, min_len: i32, v5: &mut Vec<i32>, v3: &mut Vec<i32>, out: &mut impl Write) {
+    use std::io::{BufRead, BufReader};
+    let f = std::fs::File::open(path).unwrap_or_else(|e| crate::common::fail(format!("seeBreaks: could not open manifest {path}: {e}")));
+    let mut reader = BufReader::with_capacity(256 * 1024, f);
+    let mut line = String::new();
     let mut prog = 0;
-    while let Some(Ok(())) = reader.read(&mut rec) {
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        let mut cols = line.split_ascii_whitespace();
+        let (_id, _chr, Some(s), Some(e)) = (cols.next(), cols.next(), cols.next(), cols.next()) else { continue };
+        let (start, end) = (int(s), int(e));
+        if end - start < min_len {
+            continue;
+        }
+        v5.push(start);
+        v3.push(end);
+        prog += 1;
+        progress(prog, out);
+    }
+}
+
+fn bam_unpack(path: &str, threads: usize, min_len: i32, v5: &mut Vec<i32>, v3: &mut Vec<i32>, out: &mut impl Write) {
+    let mut reader = crate::hts::open_bam(path, threads);
+    let mut rec = crate::hts::Record::default();
+    let mut prog = 0;
+    while let Ok(true) = reader.read_record(&mut rec) {
         let (start, end) = crate::hts::ref_span(&rec);
         if end - start < min_len {
             continue;
@@ -288,6 +329,92 @@ fn bam_unpack(path: &str, min_len: i32, v5: &mut Vec<i32>, v3: &mut Vec<i32>, ou
         prog += 1;
         progress(prog, out);
     }
+}
+
+/// Kaplan-Meier right-censored track-length PMF `(length, weight)` from `(length, uncensored)` pairs.
+fn kaplan_meier_pmf(obs: &[(i32, bool)]) -> Vec<(f64, f64)> {
+    if obs.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted = obs.to_vec();
+    sorted.sort_unstable_by_key(|&(len, ev)| (len, !ev)); // uncensored before censored at ties
+    let mut at_risk = sorted.len() as f64;
+    let mut surv = 1.0f64;
+    let mut pmf: Vec<(f64, f64)> = Vec::new();
+    let mut i = 0;
+    while i < sorted.len() {
+        let len = sorted[i].0;
+        let (mut d, mut c) = (0.0, 0.0);
+        while i < sorted.len() && sorted[i].0 == len {
+            if sorted[i].1 {
+                d += 1.0;
+            } else {
+                c += 1.0;
+            }
+            i += 1;
+        }
+        if d > 0.0 && at_risk > 0.0 {
+            let prev = surv;
+            surv *= 1.0 - d / at_risk;
+            pmf.push((len as f64, prev - surv));
+        }
+        at_risk -= d + c;
+    }
+    if surv > 1e-12 {
+        let max_len = sorted.last().unwrap().0 as f64;
+        if let Some(last) = pmf.last_mut().filter(|(l, _)| (*l - max_len).abs() < 1e-6) {
+            last.1 += surv;
+        } else {
+            pmf.push((max_len, surv));
+        }
+    }
+    pmf
+}
+
+/// Exact expected run-off probability over read lengths `read_lens` and weighted track PMF `(len, weight)`.
+/// For a uniform integer fork start in `[r5+fs, r3-fs]` (count `m = R - 2*fs + 1`),
+/// `P(run_off | L, R, tol) = clamp(L + tol - fs, 0, m) / m`.
+fn expected_runoff_exact(read_lens: &[i32], pmf: &[(f64, f64)], fs: i32, tol: i32) -> f64 {
+    let valid_m: Vec<f64> = read_lens.iter().filter_map(|&r| {
+        let m = (r - 2 * fs + 1) as f64;
+        (m > 0.0).then_some(m)
+    }).collect();
+    if valid_m.is_empty() || pmf.is_empty() {
+        return 0.0;
+    }
+    let mut ms = valid_m;
+    ms.sort_by(|a, b| a.total_cmp(b));
+    let nr = ms.len() as f64;
+    let mut inv_prefix = vec![0.0f64; ms.len() + 1];
+    for (i, &m) in ms.iter().enumerate() {
+        inv_prefix[i + 1] = inv_prefix[i] + 1.0 / m;
+    }
+    let inv_total = inv_prefix[ms.len()];
+    let mut exp_p = 0.0;
+    let mut w_sum = 0.0;
+    for &(len, w) in pmf {
+        w_sum += w;
+        let num = (len + (tol - fs) as f64).max(0.0);
+        if num <= 0.0 {
+            continue;
+        }
+        // For m <= num, prob = 1.0; for m > num, prob = num / m.
+        let k = ms.partition_point(|&m| m <= num);
+        let sum_prob = k as f64 + num * (inv_total - inv_prefix[k]);
+        exp_p += w * (sum_prob / nr);
+    }
+    if w_sum > 0.0 { exp_p / w_sum } else { 0.0 }
+}
+
+/// Normal upper-tail p-value `1 - Phi(z)` using Abramowitz & Stegun 7.1.26 erfc approximation.
+fn normal_upper_p(z: f64) -> f64 {
+    if z <= 0.0 {
+        return 0.5 * (1.0 + (1.0 - normal_upper_p(-z) * 2.0));
+    }
+    let x = z / std::f64::consts::SQRT_2;
+    let t = 1.0 / (1.0 + 0.3275911 * x);
+    let poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    0.5 * poly * (-x * x).exp()
 }
 
 fn simulation(v5: &[i32], v3: &[i32], fork_len: &[i32], n_forks: usize, fs: i32, tol: i32) -> Vec<f64> {
@@ -396,10 +523,12 @@ pub fn main(argv: &[String]) -> i32 {
 
     let mut v5 = Vec::new();
     let mut v3 = Vec::new();
-    if args.human_readable {
+    if args.manifest_set {
+        manifest_unpack(&args.manifest, min_len, &mut v5, &mut v3, &mut out);
+    } else if args.human_readable {
         detect_unpack(&args.detect, min_len, &mut v5, &mut v3, &mut out);
     } else {
-        bam_unpack(&args.detect, min_len, &mut v5, &mut v3, &mut out);
+        bam_unpack(&args.detect, args.threads, min_len, &mut v5, &mut v3, &mut out);
     }
 
     let mut n_forks = 0i32;
@@ -418,7 +547,7 @@ pub fn main(argv: &[String]) -> i32 {
             if (is_right && gap5 > fs) || (!is_right && gap3 > fs) {
                 n_forks += 1;
             }
-            tracks.push(Track { is_right, gap5, gap3 });
+            tracks.push(Track { chrom: cols[0].clone(), s5, s3, is_right, gap5, gap3 });
         }
         tracks
     };
@@ -445,6 +574,127 @@ pub fn main(argv: &[String]) -> i32 {
                 .collect()
         })
         .collect();
+
+    if !args.legacy {
+        // Exact closed-form censored Kaplan-Meier break estimator (zero MC variance).
+        let read_lens: Vec<i32> = v5.iter().zip(&v3).map(|(&a, &b)| b - a).collect();
+        let mut km_obs: Vec<(i32, bool)> = track_lens.iter().map(|&l| (l, true)).collect();
+        for t in right_tracks.iter().chain(&left_tracks) {
+            let censored = (t.is_right && t.gap5 > fs && t.gap3 < end_tol) || (!t.is_right && t.gap3 > fs && t.gap5 < end_tol);
+            if censored && t.s3 > t.s5 {
+                km_obs.push((t.s3 - t.s5, false));
+            }
+        }
+        let pmf = kaplan_meier_pmf(&km_obs);
+        let km_mean: f64 = pmf.iter().map(|&(l, w)| l * w).sum();
+        let exp_by_tol: Vec<f64> = tols.iter().map(|&tol| expected_runoff_exact(&read_lens, &pmf, fs, tol)).collect();
+        let obs_by_tol: Vec<f64> = run_offs
+            .iter()
+            .map(|ro| if ro.is_empty() { 0.0 } else { ro.iter().filter(|&&b| b).count() as f64 / ro.len() as f64 })
+            .collect();
+        let sim_mean = vector_mean(&exp_by_tol);
+        let obs_mean = vector_mean(&obs_by_tol);
+        let nf = (n_forks.max(1)) as f64;
+        let obs_sd = (obs_mean * (1.0 - obs_mean) / nf).sqrt();
+        let sim_sd = (sim_mean * (1.0 - sim_mean) / (read_lens.len().max(1) as f64)).sqrt();
+        let dif_mean = obs_mean - sim_mean;
+        let dif_sd = (obs_sd * obs_sd + sim_sd * sim_sd).sqrt();
+        let lo = dif_mean - 1.96 * dif_sd;
+        let hi = dif_mean + 1.96 * dif_sd;
+        let null_se = (sim_mean * (1.0 - sim_mean) / nf).sqrt().max(1e-12);
+        let z = (obs_mean - sim_mean) / null_se;
+        let p_val = normal_upper_p(z);
+
+        let _ = write!(
+            out,
+            "\nMode: ExactKM (Kaplan-Meier censored mean track length = {} bp)\n\
+Number of forks: {n_forks}\nExpected fraction of analogue tracks at read ends\n   Estimate: {}\n   StandardError: {}\n\
+Observed fraction of analogue tracks at read ends\n   Estimate: {}\n   StandardError: {}\n\
+Difference between observed and expected\n   Estimate: {}\n   StandardError: {}\n   95% Confidence Interval: [{}, {}]\n   One-sided p-value: {}\n",
+            g(km_mean),
+            g(sim_mean),
+            g(sim_sd),
+            g(obs_mean),
+            g(obs_sd),
+            g(dif_mean),
+            g(dif_sd),
+            g(lo),
+            g(hi),
+            g(p_val)
+        );
+        let _ = out.flush();
+
+        let start_time = crate::common::local_time("%d/%m/%Y %H:%M:%S");
+        let f = std::fs::File::create(&args.output)
+            .unwrap_or_else(|e| crate::common::fail(format!("seeBreaks: could not create output {}: {e}", args.output)));
+        let src = if args.manifest_set { &args.manifest } else { &args.detect };
+        let mut s = format!(
+            "#DetectFile {src}\n#ForkFiles {} {}\n#Mode ExactKM\n#SystemStartTime {start_time}\n#Software {}\n#Version {VERSION}\n#Commit {}\n#nForks {n_forks}\n\
+#KMCorrectedMeanTrackLen {}\n#ExpectedReadEndFraction {}\n#ExpectedReadEndFraction_StdErr {}\n#ObservedReadEndFraction {}\n#ObservedReadEndFraction_StdErr {}\n\
+#Difference {}\n#Difference_StdErr {}\n#95ConfidenceInterval {} {}\n#PValue {}\n>ExpectedReadEndFractions:\n",
+            args.l_fork,
+            args.r_fork,
+            exe_path(),
+            git_commit(),
+            g(km_mean),
+            g(sim_mean),
+            g(sim_sd),
+            g(obs_mean),
+            g(obs_sd),
+            g(dif_mean),
+            g(dif_sd),
+            g(lo),
+            g(hi),
+            g(p_val)
+        );
+        for v in &exp_by_tol {
+            s += &g(*v);
+            s.push('\n');
+        }
+        s += ">ObservedReadEndFractions:\n";
+        for v in &obs_by_tol {
+            s += &g(*v);
+            s.push('\n');
+        }
+        if let Err(e) = std::io::BufWriter::new(f).write_all(s.as_bytes()) {
+            crate::common::fail(format!("seeBreaks: write failed for {}: {e}", args.output));
+        }
+
+        if !args.loci.is_empty() {
+            let loci_path = format!("{}.loci.tsv", args.output);
+            let lf = std::fs::File::create(&loci_path)
+                .unwrap_or_else(|e| crate::common::fail(format!("seeBreaks: could not create {loci_path}: {e}")));
+            let mut lw = std::io::BufWriter::new(lf);
+            let _ = writeln!(lw, "chrom\tstart\tend\tname\tn_forks\tobs_runoff\texp_runoff\tp_value");
+            let base_p = exp_by_tol[0];
+            for cols in bed_rows(&args.loci) {
+                if cols.len() < 3 {
+                    continue;
+                }
+                let (chr, lo_bp, hi_bp) = (&cols[0], int(&cols[1]), int(&cols[2]));
+                let name = cols.get(3).map(String::as_str).unwrap_or(".");
+                let (mut nf_loc, mut obs_loc) = (0usize, 0usize);
+                for t in right_tracks.iter().chain(&left_tracks) {
+                    if t.chrom == *chr && t.s3 >= lo_bp && t.s5 <= hi_bp {
+                        if (t.is_right && t.gap5 > fs) || (!t.is_right && t.gap3 > fs) {
+                            nf_loc += 1;
+                            if (t.is_right && t.gap3 < end_tol) || (!t.is_right && t.gap5 < end_tol) {
+                                obs_loc += 1;
+                            }
+                        }
+                    }
+                }
+                let exp_loc = nf_loc as f64 * base_p;
+                let se = (nf_loc as f64 * base_p * (1.0 - base_p)).sqrt().max(1e-12);
+                let p = if nf_loc > 0 { normal_upper_p((obs_loc as f64 - exp_loc) / se) } else { 1.0 };
+                let _ = writeln!(lw, "{chr}\t{lo_bp}\t{hi_bp}\t{name}\t{nf_loc}\t{obs_loc}\t{}\t{}", g(exp_loc), g(p));
+            }
+            if let Err(e) = lw.flush() {
+                crate::common::fail(format!("seeBreaks: write failed for {loci_path}: {e}"));
+            }
+        }
+        return 0;
+    }
 
     // release stdout lock before spawning worker threads so worker diagnostics never deadlock
     let _ = out.flush();
@@ -502,36 +752,37 @@ Difference between observed and expected\n   Estimate: {}\n   StandardError: {}\
     let _ = out.flush();
 
     let start_time = crate::common::local_time("%d/%m/%Y %H:%M:%S");
-    // std::ofstream silently writes nothing when the file cannot be opened
-    if let Ok(f) = std::fs::File::create(&args.output) {
-        let mut s = format!(
-            "#DetectFile {}\n#ForkFiles {} {}\n#SystemStartTime {start_time}\n#Software {}\n#Version {VERSION}\n#Commit {}\n#nForks {n_forks}\n\
+    let f = std::fs::File::create(&args.output)
+        .unwrap_or_else(|e| crate::common::fail(format!("seeBreaks: could not create output {}: {e}", args.output)));
+    let src = if args.manifest_set { &args.manifest } else { &args.detect };
+    let mut s = format!(
+        "#DetectFile {src}\n#ForkFiles {} {}\n#SystemStartTime {start_time}\n#Software {}\n#Version {VERSION}\n#Commit {}\n#nForks {n_forks}\n\
 #ExpectedReadEndFraction {}\n#ExpectedReadEndFraction_StdErr {}\n#ObservedReadEndFraction {}\n#ObservedReadEndFraction_StdErr {}\n\
 #Difference {}\n#Difference_StdErr {}\n#95ConfidenceInterval {} {}\n>ExpectedReadEndFractions:\n",
-            args.detect,
-            args.l_fork,
-            args.r_fork,
-            exe_path(),
-            git_commit(),
-            g(sim_mean),
-            g(sim_sd),
-            g(obs_mean),
-            g(obs_sd),
-            g(dif_mean),
-            g(dif_sd),
-            g(lo),
-            g(hi)
-        );
-        for v in &total_sim {
-            s += &g(*v);
-            s.push('\n');
-        }
-        s += ">ObservedReadEndFractions:\n";
-        for v in &total_obs {
-            s += &g(*v);
-            s.push('\n');
-        }
-        let _ = std::io::BufWriter::new(f).write_all(s.as_bytes());
+        args.l_fork,
+        args.r_fork,
+        exe_path(),
+        git_commit(),
+        g(sim_mean),
+        g(sim_sd),
+        g(obs_mean),
+        g(obs_sd),
+        g(dif_mean),
+        g(dif_sd),
+        g(lo),
+        g(hi)
+    );
+    for v in &total_sim {
+        s += &g(*v);
+        s.push('\n');
+    }
+    s += ">ObservedReadEndFractions:\n";
+    for v in &total_obs {
+        s += &g(*v);
+        s.push('\n');
+    }
+    if let Err(e) = std::io::BufWriter::new(f).write_all(s.as_bytes()) {
+        crate::common::fail(format!("seeBreaks: write failed for {}: {e}", args.output));
     }
     0
 }
@@ -555,5 +806,35 @@ mod tests {
         assert_eq!(g(0.123456789), "0.123457");
         assert_eq!(g(1e-7), "1e-07");
         assert_eq!(g(0.0), "0");
+    }
+
+    #[test]
+    fn closed_form_matches_monte_carlo() {
+        let v5 = vec![0; 10];
+        let v3 = vec![20000, 25000, 30000, 35000, 40000, 45000, 50000, 60000, 70000, 80000];
+        let read_lens: Vec<i32> = v3.clone();
+        let track_lens = vec![4000, 6000, 8000, 10000, 14000, 18000];
+        let pmf: Vec<(f64, f64)> = track_lens.iter().map(|&l| (l as f64, 1.0 / track_lens.len() as f64)).collect();
+        let exact = expected_runoff_exact(&read_lens, &pmf, 2000, 250);
+        let mc = vector_mean(&simulation(&v5, &v3, &track_lens, 200, 2000, 250));
+        assert!((exact - mc).abs() < 2e-3, "exact={exact} mc={mc}");
+    }
+
+    #[test]
+    fn kaplan_meier_corrects_censoring_bias() {
+        // Half of tracks are 5 kb (uncensored), half are 20 kb (half of which are censored at 12 kb).
+        let mut obs = Vec::new();
+        for _ in 0..100 {
+            obs.push((5000, true));
+        }
+        for _ in 0..50 {
+            obs.push((12000, false)); // right-censored
+            obs.push((20000, true));
+        }
+        let naive_mean = (100.0 * 5000.0 + 50.0 * 20000.0) / 150.0; // 10,000 (downward biased!)
+        let pmf = kaplan_meier_pmf(&obs);
+        let km_mean: f64 = pmf.iter().map(|&(l, w)| l * w).sum();
+        assert!(naive_mean < 10500.0);
+        assert!((km_mean - 12500.0).abs() < 100.0, "expected KM mean ~12500, got {km_mean}");
     }
 }

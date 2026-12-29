@@ -1,4 +1,5 @@
 // CUDA kernels for the detect CNN (src/gpu.rs). Compiled to src/kernels.ptx by scripts/build-ptx.sh.
+// BatchNorm scale and offset are folded into conv/pointwise weights and biases at model load time.
 #define HID 16
 #define RD 20
 
@@ -22,9 +23,6 @@ __device__ __forceinline__ float sigm(float x) {
     return fmaf(0.5f, tanh_fast(0.5f * x), 0.5f);
 }
 
-// Two stacked masked GRUs (HID=16) + k-mer embeddings -> 64 features.
-// 16 threads (one half-warp) cooperate per row: each lane owns one hidden unit of h1 and h2 (2 registers total),
-// exchanging hidden states via __shfl_sync with zero register spills and coalesced reads/writes.
 #define NP 2544
 #define GRU_ROWS 16
 extern "C" __global__ void __launch_bounds__(256) gru_embed(
@@ -68,7 +66,7 @@ extern "C" __global__ void __launch_bounds__(256) gru_embed(
     float h2 = 0.f;
     for (int t = 0; t < RD; t++) {
         float v = row_sig[t];
-        if (v == 0.f) continue;  // uniform across all 16 lanes of this row
+        if (v == 0.f) continue;
         float rz = br1[lane];
         float rr = br1[HID + lane];
         float rh = br1[2 * HID + lane];
@@ -144,8 +142,6 @@ extern "C" __global__ void dense_softmax(
 #define MAX_TAPS 17
 #define HALO_M (BM + MAX_TAPS - 1)  // 144
 
-// Shared-memory vectorized 1D depthwise convolution: 64 rows x 64 channels per block, float4 coalesced I/O.
-// Used for N >= 128 separable layers so depthwise work runs once per input channel instead of N/64 times.
 #define DW_BM 64
 #define DW_HALO (DW_BM + MAX_TAPS - 1)  // 80
 extern "C" __global__ void __launch_bounds__(256, 4) dwconv_smem(
@@ -155,8 +151,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) dwconv_smem(
     __shared__ float4 Dws[MAX_TAPS][16];
 
     int tid = threadIdx.x;
-    int c4 = tid & 15;   // 16 float4s = 64 channels
-    int r0 = tid >> 4;   // 0..15
+    int c4 = tid & 15;
+    int r0 = tid >> 4;
     int m0 = blockIdx.y * DW_BM;
     int k0 = blockIdx.x * 64;
     int pad = (taps - 1) >> 1;
@@ -186,42 +182,35 @@ extern "C" __global__ void __launch_bounds__(256, 4) dwconv_smem(
             for (int t = 0; t < 17; t++) {
                 float4 xv = Xs[r + t][c4];
                 float4 wv = Dws[t][c4];
-                s.x = fmaf(xv.x, wv.x, s.x);
-                s.y = fmaf(xv.y, wv.y, s.y);
-                s.z = fmaf(xv.z, wv.z, s.z);
-                s.w = fmaf(xv.w, wv.w, s.w);
+                s.x = fmaf(xv.x, wv.x, s.x); s.y = fmaf(xv.y, wv.y, s.y);
+                s.z = fmaf(xv.z, wv.z, s.z); s.w = fmaf(xv.w, wv.w, s.w);
             }
         } else if (taps == 9) {
             #pragma unroll
             for (int t = 0; t < 9; t++) {
                 float4 xv = Xs[r + t][c4];
                 float4 wv = Dws[t][c4];
-                s.x = fmaf(xv.x, wv.x, s.x);
-                s.y = fmaf(xv.y, wv.y, s.y);
-                s.z = fmaf(xv.z, wv.z, s.z);
-                s.w = fmaf(xv.w, wv.w, s.w);
+                s.x = fmaf(xv.x, wv.x, s.x); s.y = fmaf(xv.y, wv.y, s.y);
+                s.z = fmaf(xv.z, wv.z, s.z); s.w = fmaf(xv.w, wv.w, s.w);
             }
         } else {
             for (int t = 0; t < taps; t++) {
                 float4 xv = Xs[r + t][c4];
                 float4 wv = Dws[t][c4];
-                s.x = fmaf(xv.x, wv.x, s.x);
-                s.y = fmaf(xv.y, wv.y, s.y);
-                s.z = fmaf(xv.z, wv.z, s.z);
-                s.w = fmaf(xv.w, wv.w, s.w);
+                s.x = fmaf(xv.x, wv.x, s.x); s.y = fmaf(xv.y, wv.y, s.y);
+                s.z = fmaf(xv.z, wv.z, s.z); s.w = fmaf(xv.w, wv.w, s.w);
             }
         }
         *reinterpret_cast<float4*>(y + (size_t)q * K + k0 + c4 * 4) = s;
     }
 }
 
-// Double-buffered 1x1 pointwise GEMM + bias + BN + optional tanh (BM=128, BN=64, BK=16, 8x4 per thread).
-// One __syncthreads() per BK=16 tile with global loads of tile k0+16 overlapped with the 512 FMAs of tile k0.
+// Double-buffered 1x1 pointwise GEMM + folded bias + optional tanh.
+// Stride BM + 4 on As eliminates 4-way shared-memory bank conflicts on tile writes.
 extern "C" __global__ void __launch_bounds__(256, 3) gemm_1x1(
         const float* __restrict__ x, const float* __restrict__ pw, float* __restrict__ y,
-        const float* __restrict__ b, const float* __restrict__ sc, const float* __restrict__ of,
-        const unsigned char* __restrict__ valid, int rows, int N, int K, int act) {
-    __shared__ float As[2][BK][BM];
+        const float* __restrict__ b, const unsigned char* __restrict__ valid, int rows, int N, int K, int act) {
+    __shared__ float As[2][BK][BM + 4];
     __shared__ float Bs[2][BK][BN];
 
     int tid = threadIdx.x;
@@ -230,15 +219,14 @@ extern "C" __global__ void __launch_bounds__(256, 3) gemm_1x1(
     int m0 = blockIdx.y * BM;
     int n0 = blockIdx.x * BN;
 
-    // Each thread loads two float4s of x (512 float4s = 128 rows x 16 cols) and one float4 of pw (256 float4s = 16 x 64).
-    int ar0 = tid >> 2;         // 0..63
-    int ar1 = ar0 + 64;         // 64..127
-    int ac4 = tid & 3;          // 0..3 -> cols 0,4,8,12
+    int ar0 = tid >> 2;
+    int ar1 = ar0 + 64;
+    int ac4 = tid & 3;
     int ac = ac4 * 4;
     int q0 = m0 + ar0;
     int q1 = m0 + ar1;
-    int br = tid >> 4;          // 0..15
-    int bc4 = tid & 15;         // 0..15 -> cols 0..60
+    int br = tid >> 4;
+    int bc4 = tid & 15;
 
     float acc[8][4];
     #pragma unroll
@@ -246,7 +234,6 @@ extern "C" __global__ void __launch_bounds__(256, 3) gemm_1x1(
         #pragma unroll
         for (int j = 0; j < 4; j++) acc[i][j] = 0.f;
 
-    // Prologue: load tile 0 into buffer 0
     {
         float4 v0 = (q0 < rows) ? *reinterpret_cast<const float4*>(x + (size_t)q0 * K + ac) : make_float4(0.f, 0.f, 0.f, 0.f);
         float4 v1 = (q1 < rows) ? *reinterpret_cast<const float4*>(x + (size_t)q1 * K + ac) : make_float4(0.f, 0.f, 0.f, 0.f);
@@ -293,19 +280,16 @@ extern "C" __global__ void __launch_bounds__(256, 3) gemm_1x1(
 
     int ch0 = n0 + tx * 4;
     float4 bv = *reinterpret_cast<const float4*>(b + ch0);
-    float4 scv = *reinterpret_cast<const float4*>(sc + ch0);
-    float4 ofv = *reinterpret_cast<const float4*>(of + ch0);
-
     #pragma unroll
     for (int i = 0; i < 8; i++) {
         int r = m0 + ty * 8 + i;
         if (r >= rows) continue;
         float4 out4 = make_float4(0.f, 0.f, 0.f, 0.f);
         if (valid[r]) {
-            float v0 = fmaf(acc[i][0] + bv.x, scv.x, ofv.x);
-            float v1 = fmaf(acc[i][1] + bv.y, scv.y, ofv.y);
-            float v2 = fmaf(acc[i][2] + bv.z, scv.z, ofv.z);
-            float v3 = fmaf(acc[i][3] + bv.w, scv.w, ofv.w);
+            float v0 = acc[i][0] + bv.x;
+            float v1 = acc[i][1] + bv.y;
+            float v2 = acc[i][2] + bv.z;
+            float v3 = acc[i][3] + bv.w;
             if (act) {
                 v0 = tanh_fast(v0); v1 = tanh_fast(v1); v2 = tanh_fast(v2); v3 = tanh_fast(v3);
             }
@@ -315,11 +299,10 @@ extern "C" __global__ void __launch_bounds__(256, 3) gemm_1x1(
     }
 }
 
-// Fused depthwise + pointwise 1D separable conv for N == 64 (grid.x == 1, so zero redundant depthwise work).
+// Fused depthwise + pointwise 1D separable conv for N == 64 (folded BN bias).
 extern "C" __global__ void __launch_bounds__(256, 3) conv_sep(
         const float* __restrict__ x, const float* __restrict__ dw, const float* __restrict__ pw, float* __restrict__ y,
-        const float* __restrict__ b, const float* __restrict__ sc, const float* __restrict__ of,
-        const unsigned char* __restrict__ valid, int rows, int N, int K, int taps, int act) {
+        const float* __restrict__ b, const unsigned char* __restrict__ valid, int rows, int N, int K, int taps, int act) {
     __shared__ float Xs[HALO_M][BK];
     __shared__ float Dws[MAX_TAPS][BK];
     __shared__ float As[BK][BM + 4];
@@ -405,19 +388,16 @@ extern "C" __global__ void __launch_bounds__(256, 3) conv_sep(
 
     int ch0 = n0 + tx * 4;
     float4 bv = *reinterpret_cast<const float4*>(b + ch0);
-    float4 scv = *reinterpret_cast<const float4*>(sc + ch0);
-    float4 ofv = *reinterpret_cast<const float4*>(of + ch0);
-
     #pragma unroll
     for (int i = 0; i < 8; i++) {
         int r = m0 + ty * 8 + i;
         if (r >= rows) continue;
         float4 out4 = make_float4(0.f, 0.f, 0.f, 0.f);
         if (valid[r]) {
-            float v0 = fmaf(acc[i][0] + bv.x, scv.x, ofv.x);
-            float v1 = fmaf(acc[i][1] + bv.y, scv.y, ofv.y);
-            float v2 = fmaf(acc[i][2] + bv.z, scv.z, ofv.z);
-            float v3 = fmaf(acc[i][3] + bv.w, scv.w, ofv.w);
+            float v0 = acc[i][0] + bv.x;
+            float v1 = acc[i][1] + bv.y;
+            float v2 = acc[i][2] + bv.z;
+            float v3 = acc[i][3] + bv.w;
             if (act) {
                 v0 = tanh_fast(v0); v1 = tanh_fast(v1); v2 = tanh_fast(v2); v3 = tanh_fast(v3);
             }
@@ -427,12 +407,11 @@ extern "C" __global__ void __launch_bounds__(256, 3) conv_sep(
     }
 }
 
-// Multi-tap 1D convolution (BM=128, BN=64, BK=16, 8x4 per thread) with double-buffered Bs across taps:
-// loads the (BM + taps - 1) x BK halo ONCE per k0 tile and overlaps tap t+1 weight fetch with tap t FMAs (1 barrier/tap).
+// Multi-tap 1D convolution with double-buffered Bs across taps and folded BN bias.
 extern "C" __global__ void __launch_bounds__(256, 3) conv(
         const float* __restrict__ x, const float* __restrict__ W, float* y,
-        const float* __restrict__ b, const float* __restrict__ sc, const float* __restrict__ of,
-        const unsigned char* __restrict__ valid, const float* res, int rows, int N, int K, int taps, int act) {
+        const float* __restrict__ b, const unsigned char* __restrict__ valid, const float* res,
+        int rows, int N, int K, int taps, int act) {
     __shared__ float As[BK][HALO_M + 4];
     __shared__ float Bs[2][BK][BN];
 
@@ -502,9 +481,6 @@ extern "C" __global__ void __launch_bounds__(256, 3) conv(
 
     int ch0 = n0 + tx * 4;
     float4 bv = *reinterpret_cast<const float4*>(b + ch0);
-    float4 scv = *reinterpret_cast<const float4*>(sc + ch0);
-    float4 ofv = *reinterpret_cast<const float4*>(of + ch0);
-
     #pragma unroll
     for (int i = 0; i < 8; i++) {
         int r = m0 + ty * 8 + i;
@@ -512,10 +488,10 @@ extern "C" __global__ void __launch_bounds__(256, 3) conv(
         size_t o = (size_t)r * N + ch0;
         float4 out4 = make_float4(0.f, 0.f, 0.f, 0.f);
         if (valid[r]) {
-            float v0 = fmaf(acc[i][0] + bv.x, scv.x, ofv.x);
-            float v1 = fmaf(acc[i][1] + bv.y, scv.y, ofv.y);
-            float v2 = fmaf(acc[i][2] + bv.z, scv.z, ofv.z);
-            float v3 = fmaf(acc[i][3] + bv.w, scv.w, ofv.w);
+            float v0 = acc[i][0] + bv.x;
+            float v1 = acc[i][1] + bv.y;
+            float v2 = acc[i][2] + bv.z;
+            float v3 = acc[i][3] + bv.w;
             if (res) {
                 float4 rv = *reinterpret_cast<const float4*>(res + o);
                 v0 = tanh_fast(rv.x + v0);

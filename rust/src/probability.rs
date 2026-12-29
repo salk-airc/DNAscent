@@ -42,6 +42,7 @@ pub fn uniform_pdf(lb: f64, ub: f64, x: f64) -> f64 {
     if x >= lb && x <= ub { 1.0 / (ub - lb) } else { 0.0 }
 }
 
+#[allow(dead_code)]
 pub fn normal_pdf(mu: f64, sigma: f64, x: f64) -> f64 {
     let d = x - mu;
     (1.0 / (2.0 * (sigma * sigma) * std::f64::consts::PI).sqrt()) * (-(d * d) / (2.0 * (sigma * sigma))).exp()

@@ -17,8 +17,9 @@ pub struct RunArgs {
 
 /// `extra` lists the optional flags this executable accepts beyond -b -r -i -o -t -q -l -m.
 pub fn parse(argv: &[String], help: &str, extra: &[&str]) -> RunArgs {
+    let subcmd = argv.first().map(|s| s.as_str()).unwrap_or("DNAscent");
     if argv.len() < 2 {
-        println!("Exiting with error.  Insufficient arguments passed to DNAscent detect.\n{help}");
+        println!("Exiting with error.  Insufficient arguments passed to DNAscent {subcmd}.\n{help}");
         std::process::exit(1);
     }
     if argv[1] == "-h" || argv[1] == "--help" {
@@ -26,7 +27,7 @@ pub fn parse(argv: &[String], help: &str, extra: &[&str]) -> RunArgs {
         std::process::exit(0);
     }
     if argv.len() < 4 {
-        println!("Exiting with error.  Insufficient arguments passed to DNAscent detect.");
+        println!("Exiting with error.  Insufficient arguments passed to DNAscent {subcmd}.");
         std::process::exit(1);
     }
     let mut a = RunArgs {

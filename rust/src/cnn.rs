@@ -1,13 +1,18 @@
-//! Native inference for the detect CNN (Keras SavedModel "detect_model_BrdUEdU_DNAr10_4_1").
-//! Weights come from the TF checkpoint (variables.index/.data); the two embedding tables are
-//! float64 constants inside saved_model.pb.
+//! Native inference for the detect CNN (v4 ResNet/SepConv + v5 T-only ConvNeXt student).
+//! Loads `model.safetensors` (7.4 MB FP32, with automatic fallback to legacy TF SavedModel) and folds
+//! BatchNorm `(scale, offset)` into Conv/SepConv weights at load time across CPU, CUDA, and WebGPU.
 
+use safetensors::SafeTensors;
 use std::collections::HashMap;
+use std::path::Path;
 
 const BN_EPS: f32 = 0.001;
 pub const HID: usize = 16;
 pub const RAWDEPTH: usize = 20;
 
+// ---------------------------------------------------------------------------
+// Legacy TF SavedModel fallback reader (used only if model.safetensors absent)
+// ---------------------------------------------------------------------------
 struct Checkpoint {
     entries: HashMap<String, (Vec<usize>, u64, u64)>,
     data: Vec<u8>,
@@ -27,7 +32,6 @@ fn varint(b: &[u8], p: &mut usize) -> u64 {
     }
 }
 
-/// Minimal protobuf field walk: (field number, wire type, varint value or byte range).
 fn proto_fields(v: &[u8]) -> Vec<(u64, u8, u64, &[u8])> {
     let mut out = Vec::new();
     let mut p = 0;
@@ -52,14 +56,16 @@ fn proto_fields(v: &[u8]) -> Vec<(u64, u8, u64, &[u8])> {
                 out.push((f, wt, 0, &v[p..p + 4]));
                 p += 4;
             }
-            _ => panic!("unsupported protobuf wire type {wt}"),
+            _ => crate::common::fail(format!("unsupported protobuf wire type {wt}")),
         }
     }
     out
 }
 
 fn sstable_block(d: &[u8], off: usize, size: usize) -> Vec<(Vec<u8>, &[u8])> {
-    assert_eq!(d[off + size], 0, "compressed checkpoint blocks are not supported");
+    if d[off + size] != 0 {
+        crate::common::fail("compressed checkpoint blocks are not supported");
+    }
     let b = &d[off..off + size];
     let nr = u32::from_le_bytes(b[b.len() - 4..].try_into().unwrap()) as usize;
     let end = b.len() - 4 - 4 * nr;
@@ -127,7 +133,7 @@ impl Checkpoint {
 
     fn get(&self, key: &str, shape: &[usize]) -> Vec<f32> {
         let full = format!("{key}/.ATTRIBUTES/VARIABLE_VALUE");
-        let (dims, off, size) = self.entries.get(&full).unwrap_or_else(|| panic!("checkpoint is missing {full}"));
+        let (dims, off, size) = self.entries.get(&full).unwrap_or_else(|| crate::common::fail(format!("checkpoint missing {full}")));
         assert_eq!(dims.as_slice(), shape, "{full}");
         let b = &self.data[*off as usize..(*off + *size) as usize];
         b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
@@ -151,7 +157,6 @@ fn pb_varint(mut n: usize) -> Vec<u8> {
     }
 }
 
-/// Finds a float64 TensorProto of shape [rows, cols] stored as tensor_content and casts it to f32.
 fn find_f64_const(pb: &[u8], rows: usize, cols: usize) -> Vec<f32> {
     let dim = |v: usize| {
         let inner = [vec![0x08], pb_varint(v)].concat();
@@ -163,37 +168,42 @@ fn find_f64_const(pb: &[u8], rows: usize, cols: usize) -> Vec<f32> {
     let i = pb
         .windows(pat.len())
         .position(|w| w == pat.as_slice())
-        .unwrap_or_else(|| panic!("saved_model.pb has no float64 [{rows},{cols}] constant"));
-    pb[i + pat.len()..i + pat.len() + n].chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap()) as f32).collect()
+        .unwrap_or_else(|| crate::common::fail(format!("saved_model.pb missing float64 [{rows},{cols}] constant")));
+    pb[i + pat.len()..i + pat.len() + n]
+        .chunks_exact(8)
+        .map(|c| f64::from_le_bytes(c.try_into().unwrap()) as f32)
+        .collect()
 }
 
-#[derive(Clone)]
-pub(crate) struct Bn {
-    pub(crate) scale: Vec<f32>,
-    pub(crate) offset: Vec<f32>,
+// ---------------------------------------------------------------------------
+// Folded layers (BatchNorm folded into Conv/SepConv at load time)
+// ---------------------------------------------------------------------------
+struct Bn {
+    scale: Vec<f32>,
+    offset: Vec<f32>,
 }
 
 impl Bn {
-    fn load(ck: &Checkpoint, n: usize, c: usize) -> Bn {
-        let g = ck.layer(n, "gamma", &[c]);
-        let b = ck.layer(n, "beta", &[c]);
-        let m = ck.layer(n, "moving_mean", &[c]);
-        let v = ck.layer(n, "moving_variance", &[c]);
-        let scale: Vec<f32> = (0..c).map(|i| g[i] / (v[i] + BN_EPS).sqrt()).collect();
-        let offset = (0..c).map(|i| b[i] - m[i] * scale[i]).collect();
+    fn from_params(g: &[f32], b: &[f32], m: &[f32], v: &[f32]) -> Bn {
+        let scale: Vec<f32> = (0..g.len()).map(|i| g[i] / (v[i] + BN_EPS).sqrt()).collect();
+        let offset: Vec<f32> = (0..g.len()).map(|i| b[i] - m[i] * scale[i]).collect();
         Bn { scale, offset }
     }
-    #[inline(always)]
-    fn apply(&self, x: &mut [f32], tanh: bool) {
-        let c = self.scale.len();
-        for row in x.chunks_exact_mut(c) {
-            let it = row.iter_mut().zip(&self.scale).zip(&self.offset);
-            if tanh {
-                it.for_each(|((v, s), o)| *v = tanh_fast(*v * s + o));
-            } else {
-                it.for_each(|((v, s), o)| *v = *v * s + o);
-            }
-        }
+    fn load_ck(ck: &Checkpoint, n: usize, c: usize) -> Bn {
+        Bn::from_params(
+            &ck.layer(n, "gamma", &[c]),
+            &ck.layer(n, "beta", &[c]),
+            &ck.layer(n, "moving_mean", &[c]),
+            &ck.layer(n, "moving_variance", &[c]),
+        )
+    }
+    fn load_st(st: &SafeTensors<'_>, prefix: &str, c: usize) -> Bn {
+        Bn::from_params(
+            &st_f32(st, &format!("{prefix}.gamma"), &[c]),
+            &st_f32(st, &format!("{prefix}.beta"), &[c]),
+            &st_f32(st, &format!("{prefix}.moving_mean"), &[c]),
+            &st_f32(st, &format!("{prefix}.moving_variance"), &[c]),
+        )
     }
 }
 
@@ -202,36 +212,77 @@ pub(crate) struct Conv {
     pub(crate) k: usize,
     pub(crate) cin: usize,
     pub(crate) cout: usize,
-    pub(crate) w: Vec<f32>, // [k][cin][cout]
-    pub(crate) b: Vec<f32>,
+    pub(crate) w: Vec<f32>, // [k][cin][cout], BN scale folded in
+    pub(crate) b: Vec<f32>, // [cout], BN scale+offset folded in
 }
 
 impl Conv {
-    fn load(ck: &Checkpoint, n: usize, k: usize, cin: usize, cout: usize) -> Conv {
-        Conv { k, cin, cout, w: ck.layer(n, "kernel", &[k, cin, cout]), b: ck.layer(n, "bias", &[cout]) }
+    fn fold_bn(mut self, bn: &Bn) -> Self {
+        for tap_ci in self.w.chunks_exact_mut(self.cout) {
+            for (w, &sc) in tap_ci.iter_mut().zip(&bn.scale) {
+                *w *= sc;
+            }
+        }
+        for co in 0..self.cout {
+            self.b[co] = self.b[co] * bn.scale[co] + bn.offset[co];
+        }
+        self
     }
-    /// 'same' padded 1D convolution over x [n, cin] -> [n, cout]
+
     #[inline(always)]
-    fn forward(&self, x: &[f32], n: usize, buf: &mut Vec<f32>) -> Vec<f32> {
+    fn forward_into(&self, x: &[f32], n: usize, pad_buf: &mut Vec<f32>, out: &mut Vec<f32>, act: bool) {
         let pad = (self.k - 1) / 2;
-        buf.clear();
-        buf.resize((n + self.k - 1) * self.cin, 0.0);
-        buf[pad * self.cin..(pad + n) * self.cin].copy_from_slice(x);
-        let mut out = Vec::with_capacity(n * self.cout);
+        pad_buf.clear();
+        pad_buf.resize((n + self.k - 1) * self.cin, 0.0);
+        pad_buf[pad * self.cin..(pad + n) * self.cin].copy_from_slice(x);
+        out.clear();
+        out.reserve(n * self.cout);
         for _ in 0..n {
             out.extend_from_slice(&self.b);
         }
         for j in 0..self.k {
-            gemm_acc(&buf[j * self.cin..(j + n) * self.cin], &self.w[j * self.cin * self.cout..(j + 1) * self.cin * self.cout], &mut out, n, self.cin, self.cout);
+            gemm_acc(
+                &pad_buf[j * self.cin..(j + n) * self.cin],
+                &self.w[j * self.cin * self.cout..(j + 1) * self.cin * self.cout],
+                out,
+                n,
+                self.cin,
+                self.cout,
+            );
         }
-        out
+        if act {
+            for v in out.iter_mut() {
+                *v = tanh_fast(*v);
+            }
+        }
     }
 }
 
-/// c[m,n] += a[m,k] * b[k,n], all row-major.
+/// c[m, n] += a[m, k] * b[k, n], all row-major, using `gemm` (faer's SIMD/AVX-512/NEON microkernels).
+#[inline(always)]
 fn gemm_acc(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     unsafe {
-        matrixmultiply::sgemm(m, k, n, 1.0, a.as_ptr(), k as isize, 1, b.as_ptr(), n as isize, 1, 1.0, c.as_mut_ptr(), n as isize, 1);
+        gemm::gemm(
+            m,
+            n,
+            k,
+            c.as_mut_ptr(),
+            1,
+            n as isize,
+            true,
+            a.as_ptr(),
+            1,
+            k as isize,
+            b.as_ptr(),
+            1,
+            n as isize,
+            1.0f32,
+            1.0f32,
+            false,
+            false,
+            false,
+            gemm::Parallelism::None,
+        );
     }
 }
 
@@ -241,23 +292,25 @@ pub(crate) struct SepConv {
     pub(crate) cin: usize,
     pub(crate) cout: usize,
     pub(crate) dw: Vec<f32>, // [k][cin]
-    pub(crate) pw: Vec<f32>, // [cin][cout]
-    pub(crate) b: Vec<f32>,
+    pub(crate) pw: Vec<f32>, // [cin][cout], BN scale folded in
+    pub(crate) b: Vec<f32>,  // [cout], BN scale+offset folded in
 }
 
 impl SepConv {
-    fn load(ck: &Checkpoint, n: usize, k: usize, cin: usize, cout: usize) -> SepConv {
-        SepConv {
-            k,
-            cin,
-            cout,
-            dw: ck.layer(n, "depthwise_kernel", &[k, cin, 1]),
-            pw: ck.layer(n, "pointwise_kernel", &[1, cin, cout]),
-            b: ck.layer(n, "bias", &[cout]),
+    fn fold_bn(mut self, bn: &Bn) -> Self {
+        for row in self.pw.chunks_exact_mut(self.cout) {
+            for (w, &sc) in row.iter_mut().zip(&bn.scale) {
+                *w *= sc;
+            }
         }
+        for co in 0..self.cout {
+            self.b[co] = self.b[co] * bn.scale[co] + bn.offset[co];
+        }
+        self
     }
+
     #[inline(always)]
-    fn forward(&self, x: &[f32], n: usize, tmp: &mut Vec<f32>) -> Vec<f32> {
+    fn forward_into(&self, x: &[f32], n: usize, tmp: &mut Vec<f32>, out: &mut Vec<f32>, act: bool) {
         let (k, c) = (self.k, self.cin);
         let pad = (k - 1) / 2;
         tmp.clear();
@@ -274,34 +327,52 @@ impl SepConv {
                 }
             }
         }
-        let mut out = Vec::with_capacity(n * self.cout);
+        out.clear();
+        out.reserve(n * self.cout);
         for _ in 0..n {
             out.extend_from_slice(&self.b);
         }
-        gemm_acc(tmp, &self.pw, &mut out, n, c, self.cout);
-        out
+        gemm_acc(tmp, &self.pw, out, n, c, self.cout);
+        if act {
+            for v in out.iter_mut() {
+                *v = tanh_fast(*v);
+            }
+        }
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct Gru {
-    pub(crate) din: usize,
-    pub(crate) w: Vec<f32>,  // [din][48]
-    pub(crate) u: Vec<f32>,  // [16][48]
-    pub(crate) bi: Vec<f32>, // [48]
-    pub(crate) br: Vec<f32>, // [48]
+    pub(crate) w: Vec<f32>,
+    pub(crate) u: Vec<f32>,
+    pub(crate) bi: Vec<f32>,
+    pub(crate) br: Vec<f32>,
 }
 
 impl Gru {
-    fn load(ck: &Checkpoint, base: usize, din: usize) -> Gru {
+    fn load_ck(ck: &Checkpoint, base: usize, din: usize) -> Gru {
         let g = |i: usize, s: &[usize]| ck.get(&format!("trainable_variables/{}", base + i), s);
         let b = g(2, &[2, 3 * HID]);
-        Gru { din, w: g(0, &[din, 3 * HID]), u: g(1, &[HID, 3 * HID]), bi: b[..3 * HID].to_vec(), br: b[3 * HID..].to_vec() }
+        Gru { w: g(0, &[din, 3 * HID]), u: g(1, &[HID, 3 * HID]), bi: b[..3 * HID].to_vec(), br: b[3 * HID..].to_vec() }
+    }
+    fn load_st(st: &SafeTensors<'_>, prefix: &str, din: usize) -> Gru {
+        Gru {
+            w: st_f32(st, &format!("{prefix}.w"), &[din, 3 * HID]),
+            u: st_f32(st, &format!("{prefix}.u"), &[HID, 3 * HID]),
+            bi: st_f32(st, &format!("{prefix}.bi"), &[3 * HID]),
+            br: st_f32(st, &format!("{prefix}.br"), &[3 * HID]),
+        }
     }
 }
 
+fn st_f32(st: &SafeTensors<'_>, name: &str, shape: &[usize]) -> Vec<f32> {
+    let view = st.tensor(name).unwrap_or_else(|e| crate::common::fail(format!("safetensors missing {name}: {e}")));
+    assert_eq!(view.shape(), shape, "safetensors shape mismatch for {name}");
+    assert_eq!(view.dtype(), safetensors::Dtype::F32, "safetensors dtype mismatch for {name}");
+    view.data().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+}
+
 /// Eigen's float tanh (rational 13/6 approximation), the one TensorFlow's CPU kernels use.
-/// Plain mul/add so loops over it vectorize.
 #[inline(always)]
 fn tanh_fast(a: f32) -> f32 {
     let x = a.max(-7.905_311).min(7.905_311);
@@ -324,22 +395,26 @@ fn sigmoid(x: f32) -> f32 {
     0.5 * tanh_fast(0.5 * x) + 0.5
 }
 
+/// Runs one reset_after GRU step only on active (unmasked) rows, compacting them for the GEMM.
 #[inline(always)]
-/// Runs one reset_after GRU step for every row whose mask is set: h[n,16] updated in place.
-fn gru_step(g: &Gru, xproj: &[f32], h: &mut [f32], mask: &[bool], n: usize, rec: &mut Vec<f32>) {
+fn gru_step_active(g: &Gru, xproj: &[f32], h: &mut [f32], active: &[usize], h_pack: &mut Vec<f32>, rec: &mut Vec<f32>) {
+    let m = active.len();
+    if m == 0 {
+        return;
+    }
+    h_pack.clear();
+    h_pack.reserve(m * HID);
     rec.clear();
-    for _ in 0..n {
+    rec.reserve(m * 3 * HID);
+    for &r in active {
+        h_pack.extend_from_slice(&h[r * HID..(r + 1) * HID]);
         rec.extend_from_slice(&g.br);
     }
-    gemm_acc(h, &g.u, rec, n, HID, 3 * HID);
-    let rows = xproj.chunks_exact(3 * HID).zip(rec.chunks_exact(3 * HID)).zip(h.chunks_exact_mut(HID)).zip(mask);
-    for (((xp, rp), hr), &m) in rows {
-        if !m {
-            continue;
-        }
-        let xp: &[f32; 3 * HID] = xp.try_into().unwrap();
-        let rp: &[f32; 3 * HID] = rp.try_into().unwrap();
-        let hr: &mut [f32; HID] = hr.try_into().unwrap();
+    gemm_acc(h_pack, &g.u, rec, m, HID, 3 * HID);
+    for (idx, &r) in active.iter().enumerate() {
+        let xp = &xproj[idx * 3 * HID..(idx + 1) * 3 * HID];
+        let rp = &rec[idx * 3 * HID..(idx + 1) * 3 * HID];
+        let hr = &mut h[r * HID..(r + 1) * HID];
         for i in 0..HID {
             let z = sigmoid(xp[i] + rp[i]);
             let rr = sigmoid(xp[HID + i] + rp[HID + i]);
@@ -351,8 +426,8 @@ fn gru_step(g: &Gru, xproj: &[f32], h: &mut [f32], mask: &[bool], n: usize, rec:
 
 #[derive(Clone)]
 pub(crate) struct ResBlock {
-    pub(crate) seps: Vec<(SepConv, Bn)>,
-    pub(crate) short: (Conv, Bn),
+    pub(crate) seps: Vec<SepConv>,
+    pub(crate) short: Conv,
 }
 
 #[derive(Clone)]
@@ -361,88 +436,325 @@ pub struct Model {
     pub(crate) emb_res: Vec<f32>,
     pub(crate) gru1: Gru,
     pub(crate) gru2: Gru,
-    pub(crate) conv1: (Conv, Bn),
+    pub(crate) conv1: Conv,
     pub(crate) blocks: Vec<ResBlock>,
-    pub(crate) conv2: (Conv, Bn),
-    pub(crate) conv3: (Conv, Bn),
+    pub(crate) conv2: Conv,
+    pub(crate) conv3: Conv,
     pub(crate) conv4: Conv,
     pub(crate) dense_w: Vec<f32>,
     pub(crate) dense_b: Vec<f32>,
 }
 
-/// The detect CNN on the CPU or, with --GPU, on one or more GPUs.
+/// Optional v5 distilled T-only ConvNeXt student (loaded when a safetensors file has `arch=v5_t_convnext`).
+#[derive(Clone)]
+pub struct V5Block {
+    pub dw: Vec<f32>,      // [c][k]
+    pub dw_b: Vec<f32>,    // [c]
+    pub ln_w: Vec<f32>,    // [c]
+    pub ln_b: Vec<f32>,    // [c]
+    pub pw1_w: Vec<f32>,   // [c][c*2]
+    pub pw1_b: Vec<f32>,   // [c*2]
+    pub pw2_w: Vec<f32>,   // [c*2][c]
+    pub pw2_b: Vec<f32>,   // [c]
+    pub k: usize,
+    pub dilation: usize,
+}
+
+#[derive(Clone)]
+pub struct StudentV5 {
+    pub dim: usize,
+    pub emb_core: Vec<f32>, // [1025, 16]
+    pub emb_res: Vec<f32>,  // [257, 8]
+    pub stem_w: Vec<f32>,   // [30, dim] (16 core + 8 res + 6 signal stats/spacing)
+    pub stem_b: Vec<f32>,   // [dim]
+    pub blocks: Vec<V5Block>,
+    pub head_w: Vec<f32>,   // [dim, 3]
+    pub head_b: Vec<f32>,   // [3]
+}
+
+impl StudentV5 {
+    pub fn load(path: &Path) -> Self {
+        let raw = std::fs::read(path).unwrap_or_else(|e| crate::common::fail(format!("Could not open {}: {e}", path.display())));
+        let st = SafeTensors::deserialize(&raw).unwrap_or_else(|e| crate::common::fail(format!("Bad safetensors {}: {e}", path.display())));
+        let head_w = st.tensor("head.w").unwrap_or_else(|e| crate::common::fail(format!("v5 model missing head.w: {e}")));
+        let dim = head_w.shape()[0];
+        let mut blocks = Vec::new();
+        for (bi, &dil) in [1usize, 2, 4, 8].iter().enumerate() {
+            let dw_t = st.tensor(&format!("block{bi}.dw.w")).unwrap_or_else(|e| crate::common::fail(format!("v5 missing block{bi}: {e}")));
+            let k = dw_t.shape()[1];
+            blocks.push(V5Block {
+                dw: st_f32(&st, &format!("block{bi}.dw.w"), &[dim, k]),
+                dw_b: st_f32(&st, &format!("block{bi}.dw.b"), &[dim]),
+                ln_w: st_f32(&st, &format!("block{bi}.ln.w"), &[dim]),
+                ln_b: st_f32(&st, &format!("block{bi}.ln.b"), &[dim]),
+                pw1_w: st_f32(&st, &format!("block{bi}.pw1.w"), &[dim, dim * 2]),
+                pw1_b: st_f32(&st, &format!("block{bi}.pw1.b"), &[dim * 2]),
+                pw2_w: st_f32(&st, &format!("block{bi}.pw2.w"), &[dim * 2, dim]),
+                pw2_b: st_f32(&st, &format!("block{bi}.pw2.b"), &[dim]),
+                k,
+                dilation: dil,
+            });
+        }
+        Self {
+            dim,
+            emb_core: st_f32(&st, "emb_core", &[1025, 16]),
+            emb_res: st_f32(&st, "emb_res", &[257, 8]),
+            stem_w: st_f32(&st, "stem.w", &[30, dim]),
+            stem_b: st_f32(&st, "stem.b", &[dim]),
+            blocks,
+            head_w: st_f32(&st, "head.w", &[dim, 3]),
+            head_b: st_f32(&st, "head.b", &[3]),
+        }
+    }
+
+    /// Runs T-only dilated ConvNeXt on `n_t` thymidines: `features` is `[n_t, 6]` (mean, std, q25, q50, q75, log_dx).
+    pub fn predict_t(&self, core: &[u32], res: &[u32], stats: &[f32]) -> Vec<f32> {
+        let n = core.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let d = self.dim;
+        let mut inp = vec![0.0f32; n * 30];
+        for i in 0..n {
+            let c = core[i] as usize;
+            let r = res[i] as usize;
+            inp[i * 30..i * 30 + 16].copy_from_slice(&self.emb_core[c * 16..(c + 1) * 16]);
+            inp[i * 30 + 16..i * 30 + 24].copy_from_slice(&self.emb_res[r * 8..(r + 1) * 8]);
+            inp[i * 30 + 24..i * 30 + 30].copy_from_slice(&stats[i * 6..(i + 1) * 6]);
+        }
+        let mut x = Vec::with_capacity(n * d);
+        for _ in 0..n {
+            x.extend_from_slice(&self.stem_b);
+        }
+        gemm_acc(&inp, &self.stem_w, &mut x, n, 30, d);
+        let mut tmp = vec![0.0f32; n * d];
+        let mut hid = vec![0.0f32; n * d * 2];
+        let mut proj = vec![0.0f32; n * d];
+        for blk in &self.blocks {
+            let half = ((blk.k - 1) / 2) as isize;
+            let dil = blk.dilation as isize;
+            for t in 0..n {
+                for ch in 0..d {
+                    let mut sum = blk.dw_b[ch];
+                    for j in 0..blk.k {
+                        let q = t as isize + (j as isize - half) * dil;
+                        if q >= 0 && (q as usize) < n {
+                            sum += x[(q as usize) * d + ch] * blk.dw[ch * blk.k + j];
+                        }
+                    }
+                    tmp[t * d + ch] = sum;
+                }
+                // LayerNorm per position
+                let row = &mut tmp[t * d..(t + 1) * d];
+                let mean = row.iter().sum::<f32>() / d as f32;
+                let var = row.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / d as f32;
+                let inv = 1.0 / (var + 1e-5).sqrt();
+                for ch in 0..d {
+                    row[ch] = (row[ch] - mean) * inv * blk.ln_w[ch] + blk.ln_b[ch];
+                }
+            }
+            hid.clear();
+            for _ in 0..n {
+                hid.extend_from_slice(&blk.pw1_b);
+            }
+            gemm_acc(&tmp, &blk.pw1_w, &mut hid, n, d, d * 2);
+            for v in &mut hid {
+                // SiLU / Swish
+                *v = *v / (1.0 + (-*v).exp());
+            }
+            proj.clear();
+            for _ in 0..n {
+                proj.extend_from_slice(&blk.pw2_b);
+            }
+            gemm_acc(&hid, &blk.pw2_w, &mut proj, n, d * 2, d);
+            for (dst, &delta) in x.iter_mut().zip(&proj) {
+                *dst += delta;
+            }
+        }
+        let mut out = Vec::with_capacity(n * 3);
+        for _ in 0..n {
+            out.extend_from_slice(&self.head_b);
+        }
+        gemm_acc(&x, &self.head_w, &mut out, n, d, 3);
+        for row in out.chunks_exact_mut(3) {
+            let m = row[0].max(row[1]).max(row[2]);
+            let e = [(row[0] - m).exp(), (row[1] - m).exp(), (row[2] - m).exp()];
+            let s = e[0] + e[1] + e[2];
+            for i in 0..3 {
+                row[i] = e[i] / s;
+            }
+        }
+        out
+    }
+}
+
+/// The detect CNN on CPU, work-stealing GPU pool, or distilled v5 student.
 pub enum Net {
     Cpu(Model),
-    Gpu(Vec<crate::gpu::Gpu>),
+    Gpu(crate::gpu::GpuPool),
+    V5(StudentV5),
 }
 
 impl Net {
-    /// `gpu` is the --GPU argument: one device or a comma-separated list. Devices that cannot be used are left out; if
-    /// none can be used the model runs on the CPU, as TensorFlow's soft placement does.
     pub fn load(dir: &str, gpu: Option<&str>) -> Net {
-        let m = Model::load(dir);
-        let Some(list) = gpu else { return Net::Cpu(m) };
-        let mut backend_lock: Option<&'static str> = None;
-        let mut gs = Vec::new();
-        for d in list.split(',') {
-            match d.parse::<i32>().map_err(|_| format!("invalid device {d}")).and_then(|o| crate::gpu::Gpu::new_with_backend(&m, o, backend_lock)) {
-                Ok((g, kind)) => {
-                    // Keep multi-GPU runs on one backend so an invalid CUDA ordinal cannot silently mix in a slow iGPU.
-                    if backend_lock.is_none() {
-                        backend_lock = Some(kind);
+        let p = Path::new(dir);
+        let st_file = if p.is_file() { p.to_path_buf() } else { p.join("model.safetensors") };
+        if st_file.is_file() {
+            if let Ok(bytes) = std::fs::read(&st_file) {
+                if bytes.len() >= 8 {
+                    let hlen = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+                    if let Some(hdr) = bytes.get(8..8 + hlen) {
+                        if let Ok(s) = std::str::from_utf8(hdr) {
+                            if s.contains("\"v5_t_convnext\"") {
+                                eprintln!("Loaded v5 distilled T-only ConvNeXt student ({}).", st_file.display());
+                                return Net::V5(StudentV5::load(&st_file));
+                            }
+                        }
                     }
-                    gs.push(g);
                 }
-                Err(e) => eprintln!("Warning: could not use GPU {d} ({e})."),
             }
         }
-        if gs.is_empty() {
-            eprintln!("Warning: running the model on the CPU.");
-            return Net::Cpu(m);
+        let m = Model::load(dir);
+        let Some(list) = gpu else { return Net::Cpu(m) };
+        let ordinals: Vec<i32> = list
+            .split(',')
+            .filter_map(|d| match d.parse::<i32>() {
+                Ok(o) => Some(o),
+                Err(_) => {
+                    eprintln!("Warning: ignoring invalid GPU device {d}.");
+                    None
+                }
+            })
+            .collect();
+        match crate::gpu::GpuPool::new(&m, &ordinals) {
+            Ok(pool) => Net::Gpu(pool),
+            Err(e) => {
+                eprintln!("Warning: could not initialize GPU ({e}). Running the model on the CPU.");
+                Net::Cpu(m)
+            }
         }
-        Net::Gpu(gs)
     }
+
     pub fn predict_owned(&self, core: Vec<u32>, res: Vec<u32>, sig: Vec<f32>) -> Vec<f32> {
         match self {
             Net::Cpu(m) => m.predict(&core, &res, &sig),
-            Net::Gpu(gs) => gs.iter().min_by_key(|g| g.pending()).unwrap().predict_owned(core, res, sig),
+            Net::Gpu(pool) => pool.predict_owned(core, res, sig),
+            Net::V5(_) => unreachable!("use predict_t for v5 student"),
         }
     }
 }
 
 impl Model {
     pub fn load(dir: &str) -> Model {
+        let st_path = Path::new(dir).join("model.safetensors");
+        if st_path.is_file() {
+            Self::load_safetensors(&st_path)
+        } else {
+            Self::load_saved_model(dir)
+        }
+    }
+
+    fn load_safetensors(path: &Path) -> Model {
+        let raw = std::fs::read(path).unwrap_or_else(|e| crate::common::fail(format!("Could not open {}: {e}", path.display())));
+        let st = SafeTensors::deserialize(&raw).unwrap_or_else(|e| crate::common::fail(format!("Bad safetensors {}: {e}", path.display())));
+        let conv = |prefix: &str, k: usize, cin: usize, cout: usize, with_bn: bool| {
+            let c = Conv {
+                k,
+                cin,
+                cout,
+                w: st_f32(&st, &format!("{prefix}.w"), &[k, cin, cout]),
+                b: st_f32(&st, &format!("{prefix}.b"), &[cout]),
+            };
+            if with_bn {
+                c.fold_bn(&Bn::load_st(&st, &format!("{prefix}.bn"), cout))
+            } else {
+                c
+            }
+        };
+        let sep = |prefix: &str, k: usize, cin: usize, cout: usize| {
+            let s = SepConv {
+                k,
+                cin,
+                cout,
+                dw: st_f32(&st, &format!("{prefix}.dw"), &[k, cin]),
+                pw: st_f32(&st, &format!("{prefix}.pw"), &[cin, cout]),
+                b: st_f32(&st, &format!("{prefix}.b"), &[cout]),
+            };
+            s.fold_bn(&Bn::load_st(&st, &format!("{prefix}.bn"), cout))
+        };
+        let conv1 = conv("conv1", 3, 64, 64, true);
+        let mut blocks = Vec::with_capacity(5);
+        for (bi, &(k, cin, cout)) in [(5, 64, 64), (5, 64, 64), (9, 64, 128), (9, 128, 128), (17, 128, 256)].iter().enumerate() {
+            let mut seps = Vec::with_capacity(6);
+            for s in 0..6 {
+                let ci = if s == 0 { cin } else { cout };
+                seps.push(sep(&format!("block{bi}.sep{s}"), k, ci, cout));
+            }
+            let short = conv(&format!("block{bi}.short"), k, cin, cout, true);
+            blocks.push(ResBlock { seps, short });
+        }
+        Model {
+            emb_core: st_f32(&st, "emb_core", &[1025, 32]),
+            emb_res: st_f32(&st, "emb_res", &[257, 16]),
+            gru1: Gru::load_st(&st, "gru1", 1),
+            gru2: Gru::load_st(&st, "gru2", HID),
+            conv1,
+            blocks,
+            conv2: conv("conv2", 3, 256, 256, true),
+            conv3: conv("conv3", 3, 256, 128, true),
+            conv4: conv("conv4", 3, 128, 64, false),
+            dense_w: st_f32(&st, "dense.w", &[64, 3]),
+            dense_b: st_f32(&st, "dense.b", &[3]),
+        }
+    }
+
+    fn load_saved_model(dir: &str) -> Model {
         let ck = Checkpoint::open(dir);
         let pb_path = format!("{dir}/saved_model.pb");
         let pb = std::fs::read(&pb_path).unwrap_or_else(|_| crate::common::fail(format!("Could not open {pb_path}")));
+        let load_conv = |n: usize, k: usize, cin: usize, cout: usize| Conv {
+            k,
+            cin,
+            cout,
+            w: ck.layer(n, "kernel", &[k, cin, cout]),
+            b: ck.layer(n, "bias", &[cout]),
+        };
+        let load_sep = |n: usize, k: usize, cin: usize, cout: usize| SepConv {
+            k,
+            cin,
+            cout,
+            dw: ck.layer(n, "depthwise_kernel", &[k, cin, 1]),
+            pw: ck.layer(n, "pointwise_kernel", &[1, cin, cout]),
+            b: ck.layer(n, "bias", &[cout]),
+        };
         let mut n = 2;
-        let conv1 = (Conv::load(&ck, n, 3, 64, 64), Bn::load(&ck, n + 1, 64));
+        let conv1 = load_conv(n, 3, 64, 64).fold_bn(&Bn::load_ck(&ck, n + 1, 64));
         n += 2;
         let mut blocks = Vec::new();
         for &(k, cin, cout) in &[(5, 64, 64), (5, 64, 64), (9, 64, 128), (9, 128, 128), (17, 128, 256)] {
             let mut seps = Vec::new();
             for s in 0..5 {
                 let ci = if s == 0 { cin } else { cout };
-                seps.push((SepConv::load(&ck, n, k, ci, cout), Bn::load(&ck, n + 1, cout)));
+                seps.push(load_sep(n, k, ci, cout).fold_bn(&Bn::load_ck(&ck, n + 1, cout)));
                 n += 2;
             }
-            let sep_f = SepConv::load(&ck, n, k, cout, cout);
-            let short = Conv::load(&ck, n + 1, k, cin, cout);
-            let bn_f = Bn::load(&ck, n + 2, cout);
-            let bn_s = Bn::load(&ck, n + 3, cout);
+            let sep_f = load_sep(n, k, cout, cout);
+            let short = load_conv(n + 1, k, cin, cout);
+            let bn_f = Bn::load_ck(&ck, n + 2, cout);
+            let bn_s = Bn::load_ck(&ck, n + 3, cout);
             n += 4;
-            seps.push((sep_f, bn_f));
-            blocks.push(ResBlock { seps, short: (short, bn_s) });
+            seps.push(sep_f.fold_bn(&bn_f));
+            blocks.push(ResBlock { seps, short: short.fold_bn(&bn_s) });
         }
-        let conv2 = (Conv::load(&ck, n, 3, 256, 256), Bn::load(&ck, n + 1, 256));
-        let conv3 = (Conv::load(&ck, n + 2, 3, 256, 128), Bn::load(&ck, n + 3, 128));
-        let conv4 = Conv::load(&ck, n + 4, 3, 128, 64);
+        let conv2 = load_conv(n, 3, 256, 256).fold_bn(&Bn::load_ck(&ck, n + 1, 256));
+        let conv3 = load_conv(n + 2, 3, 256, 128).fold_bn(&Bn::load_ck(&ck, n + 3, 128));
+        let conv4 = load_conv(n + 4, 3, 128, 64);
         assert_eq!(n + 4, 78);
         Model {
             emb_core: find_f64_const(&pb, 1025, 32),
             emb_res: find_f64_const(&pb, 257, 16),
-            gru1: Gru::load(&ck, 0, 1),
-            gru2: Gru::load(&ck, 3, HID),
+            gru1: Gru::load_ck(&ck, 0, 1),
+            gru2: Gru::load_ck(&ck, 3, HID),
             conv1,
             blocks,
             conv2,
@@ -453,10 +765,7 @@ impl Model {
         }
     }
 
-    /// core/res are embedding indices per position, sig is [n][RAWDEPTH]. Returns softmax [n][3].
     pub fn predict(&self, core: &[u32], res: &[u32], sig: &[f32]) -> Vec<f32> {
-        // Each output depends on at most RADIUS positions either side, so tiles with that margin
-        // give exactly the whole-sequence result while keeping activations small.
         const TILE: usize = 4096;
         const MARGIN: usize = 128;
         let n = core.len();
@@ -496,31 +805,40 @@ impl Model {
         let n = core.len();
         assert_eq!(sig.len(), n * RAWDEPTH);
         let mut rec = Vec::new();
-
-        // signal branch: masked GRU(16, sequences) -> masked GRU(16, last state)
+        let mut h_pack = Vec::new();
         let mut h1 = vec![0.0f32; n * HID];
         let mut h2 = vec![0.0f32; n * HID];
-        let mut xp1 = vec![0.0f32; n * 3 * HID];
-        let mut xp2 = vec![0.0f32; n * 3 * HID];
-        let mut mask = vec![false; n];
+        let mut xp1 = Vec::with_capacity(n * 3 * HID);
+        let mut xp2 = Vec::with_capacity(n * 3 * HID);
+        let mut h1_act = Vec::with_capacity(n * HID);
+        let mut active = Vec::with_capacity(n);
+
         for t in 0..RAWDEPTH {
+            active.clear();
+            xp1.clear();
             for r in 0..n {
                 let x = sig[r * RAWDEPTH + t];
-                mask[r] = x != 0.0;
-                let o = &mut xp1[r * 3 * HID..(r + 1) * 3 * HID];
-                for i in 0..3 * HID {
-                    o[i] = x * self.gru1.w[i] + self.gru1.bi[i];
+                if x != 0.0 {
+                    active.push(r);
+                    for i in 0..3 * HID {
+                        xp1.push(x * self.gru1.w[i] + self.gru1.bi[i]);
+                    }
                 }
             }
-            gru_step(&self.gru1, &xp1, &mut h1, &mask, n, &mut rec);
-            for r in 0..n {
-                xp2[r * 3 * HID..(r + 1) * 3 * HID].copy_from_slice(&self.gru2.bi);
+            if active.is_empty() {
+                continue;
             }
-            gemm_acc(&h1, &self.gru2.w, &mut xp2, n, HID, 3 * HID);
-            gru_step(&self.gru2, &xp2, &mut h2, &mask, n, &mut rec);
+            gru_step_active(&self.gru1, &xp1, &mut h1, &active, &mut h_pack, &mut rec);
+            let m = active.len();
+            h1_act.clear();
+            xp2.clear();
+            for &r in &active {
+                h1_act.extend_from_slice(&h1[r * HID..(r + 1) * HID]);
+                xp2.extend_from_slice(&self.gru2.bi);
+            }
+            gemm_acc(&h1_act, &self.gru2.w, &mut xp2, m, HID, 3 * HID);
+            gru_step_active(&self.gru2, &xp2, &mut h2, &active, &mut h_pack, &mut rec);
         }
-        debug_assert_eq!(self.gru2.din, HID);
-        debug_assert_eq!(self.gru1.din, 1);
 
         let mut x = Vec::with_capacity(n * 64);
         for r in 0..n {
@@ -531,27 +849,27 @@ impl Model {
             x.extend_from_slice(&h2[r * HID..(r + 1) * HID]);
         }
 
-        let mut buf = Vec::new();
-        let mut y = self.conv1.0.forward(&x, n, &mut buf);
-        self.conv1.1.apply(&mut y, true);
+        // Reuse 4 scratch buffers across all 39 layers instead of allocating per layer.
+        let mut pad_buf = Vec::new();
+        let mut y = Vec::new();
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        self.conv1.forward_into(&x, n, &mut pad_buf, &mut y, true);
         for blk in &self.blocks {
-            let mut z = y.clone();
-            for (i, (sc, bn)) in blk.seps.iter().enumerate() {
-                z = sc.forward(&z, n, &mut buf);
-                bn.apply(&mut z, i < 5);
+            blk.seps[0].forward_into(&y, n, &mut pad_buf, &mut a, true);
+            for i in 1..blk.seps.len() {
+                blk.seps[i].forward_into(&a, n, &mut pad_buf, &mut b, i < 5);
+                std::mem::swap(&mut a, &mut b);
             }
-            let mut s = blk.short.0.forward(&y, n, &mut buf);
-            blk.short.1.apply(&mut s, false);
-            for (a, b) in z.iter_mut().zip(&s) {
-                *a = tanh_fast(*a + *b);
+            blk.short.forward_into(&y, n, &mut pad_buf, &mut b, false);
+            for (dst, &s) in a.iter_mut().zip(&b) {
+                *dst = tanh_fast(*dst + s);
             }
-            y = z;
+            std::mem::swap(&mut y, &mut a);
         }
-        y = self.conv2.0.forward(&y, n, &mut buf);
-        self.conv2.1.apply(&mut y, true);
-        y = self.conv3.0.forward(&y, n, &mut buf);
-        self.conv3.1.apply(&mut y, true);
-        y = self.conv4.forward(&y, n, &mut buf);
+        self.conv2.forward_into(&y, n, &mut pad_buf, &mut a, true);
+        self.conv3.forward_into(&a, n, &mut pad_buf, &mut b, true);
+        self.conv4.forward_into(&b, n, &mut pad_buf, &mut y, false);
 
         let mut out = Vec::with_capacity(n * 3);
         for _ in 0..n {
@@ -593,7 +911,7 @@ mod tests {
     fn tiles_match_whole_sequence() {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
         let dir = format!("{root}/dnn_models/detect_model_BrdUEdU_DNAr10_4_1");
-        if !std::path::Path::new(&dir).exists() {
+        if !Path::new(&dir).exists() {
             return;
         }
         let m = Model::load(&dir);
@@ -617,10 +935,11 @@ mod tests {
     fn matches_tensorflow() {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
         let ref_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/cnnref");
-        if !std::path::Path::new(ref_dir).exists() {
+        if !Path::new(ref_dir).exists() {
             return;
         }
-        let m = Model::load(&format!("{root}/dnn_models/detect_model_BrdUEdU_DNAr10_4_1"));
+        let dir = format!("{root}/dnn_models/detect_model_BrdUEdU_DNAr10_4_1");
+        let m = Model::load(&dir);
         assert_eq!(m.emb_core, read_f32(&format!("{ref_dir}/emb_core.f32")));
         for case in ["a", "b"] {
             let core: Vec<u32> = read_f32(&format!("{ref_dir}/in_core_{case}.f32")).iter().map(|&v| v as u32).collect();

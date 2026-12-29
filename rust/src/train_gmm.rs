@@ -2,7 +2,6 @@
 
 use crate::common::{atof, stoi, throw, ProgressBar};
 use crate::data_io::{config, kmer2index};
-use crate::probability::normal_pdf;
 use rayon::prelude::*;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -137,14 +136,21 @@ fn dbscan_keep(events: &[f64], eps: f64, min_points: u32) -> Vec<bool> {
     let mut s: Vec<f64> = events.iter().copied().filter(|x| x.is_finite()).collect();
     s.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
     // fl(v - x) is non-increasing in x, so the neighbours of v form one range of s
-    let range = |v: f64| (s.partition_point(|&x| v - x > eps), s.partition_point(|&x| v - x >= -eps));
     let mut prefix = Vec::with_capacity(s.len() + 1);
     prefix.push(0u32);
+    // O(N) two-pointer window over sorted `s` replaces 2*N binary searches.
+    let (mut lo, mut hi) = (0usize, 0usize);
     for &v in &s {
-        let (lo, hi) = range(v);
+        while lo < s.len() && v - s[lo] > eps {
+            lo += 1;
+        }
+        while hi < s.len() && v - s[hi] >= -eps {
+            hi += 1;
+        }
         let core = hi.saturating_sub(lo) >= min_points as usize;
         prefix.push(prefix.last().unwrap() + core as u32);
     }
+    let range = |v: f64| (s.partition_point(|&x| v - x > eps), s.partition_point(|&x| v - x >= -eps));
     events
         .iter()
         .map(|&v| {
@@ -174,8 +180,19 @@ fn eln(x: f64) -> Result<f64, ()> {
 #[allow(clippy::too_many_arguments)]
 fn gaussian_mixture_em_prior(pi: f64, mu1: f64, sigma1: f64, mut mu2: f64, mut sigma2: f64, data: &[f64], tolerance: f64, max_iter: i32) -> Result<[f64; 6], ()> {
     let n = data.len();
-    let p1: Vec<f64> = data.iter().map(|&x| normal_pdf(mu1, sigma1, x)).collect();
-    let mut p2: Vec<f64> = data.iter().map(|&x| normal_pdf(mu2, sigma2, x)).collect();
+    let eval_normal = |mu: f64, sigma: f64, out: &mut [f64]| {
+        let s2 = sigma * sigma;
+        let denom = 2.0 * s2;
+        let norm = 1.0 / (denom * std::f64::consts::PI).sqrt();
+        for (dst, &x) in out.iter_mut().zip(data) {
+            let d = x - mu;
+            *dst = norm * (-(d * d) / denom).exp();
+        }
+    };
+    let mut p1 = vec![0.0; n];
+    let mut p2 = vec![0.0; n];
+    eval_normal(mu1, sigma1, &mut p1);
+    eval_normal(mu2, sigma2, &mut p2);
     let mut z2 = vec![0.0; n];
     let mut pi1 = 1.0 - pi;
     let mut pi2 = pi;
@@ -206,9 +223,9 @@ fn gaussian_mixture_em_prior(pi: f64, mu1: f64, sigma1: f64, mut mu2: f64, mut s
             t += z2[j] * (data[j] - mu2) * (data[j] - mu2);
         }
         sigma2 = (t / nk2).sqrt();
+        eval_normal(mu2, sigma2, &mut p2);
         let mut ll_new = 0.0;
         for j in 0..n {
-            p2[j] = normal_pdf(mu2, sigma2, data[j]);
             ll_new += eln(pi1 * p1[j] + pi2 * p2[j])?;
         }
         improvement = ll_new - ll_old;
@@ -339,11 +356,12 @@ pub fn main(argv: &[String]) -> i32 {
             ev.len(),
             filtered.len()
         );
-        {
-            let _l = display.lock().unwrap();
-            pb_fit.display(prog.load(Ordering::Relaxed), failed.load(Ordering::Relaxed));
+        let done = prog.fetch_add(1, Ordering::Relaxed) + 1;
+        if done % 4096 == 0 || done as usize == imported.len() {
+            if let Ok(_l) = display.try_lock() {
+                pb_fit.display(done, failed.load(Ordering::Relaxed));
+            }
         }
-        prog.fetch_add(1, Ordering::Relaxed);
         Some(s)
     };
     let pool = rayon::ThreadPoolBuilder::new().num_threads(a.threads.max(1) as usize).build().unwrap();

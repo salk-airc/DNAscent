@@ -1,17 +1,15 @@
-name: Build and publish container image
+name: Test, build, and publish DNAscent
 
-# Builds the DNAscent container image and pushes it to the GitHub Container
-# Registry (GHCR) as ghcr.io/mboemo/dnascent, for linux/amd64 and linux/arm64
-# under one tag, so `docker run` picks the host's architecture. This runs
-# automatically whenever a GitHub release is published, and can also be
-# triggered manually for a specific version.
 on:
+  push:
+    branches: [master]
+  pull_request:
   release:
     types: [published]
   workflow_dispatch:
     inputs:
       version:
-        description: "DNAscent version/tag to build (e.g. 4.2.1)"
+        description: "DNAscent version/tag to build (e.g. 5.0.0)"
         required: true
 
 env:
@@ -19,9 +17,44 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run Rust unit tests
+        working-directory: rust
+        run: cargo test --release --locked
+
+  macos-metal:
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-14
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build native Apple Silicon (Metal) binary
+        working-directory: rust
+        env:
+          DNASCENT_COMMIT: ${{ github.sha }}
+        run: cargo build --release --locked
+      - name: Package macOS release tarball
+        run: |
+          mkdir -p dist/DNAscent/bin dist/DNAscent/dnn_models/detect_model_BrdUEdU_DNAr10_4_1
+          cp rust/target/release/DNAscent dist/DNAscent/bin/
+          cp -R pore_models dist/DNAscent/
+          cp dnn_models/detect_model_BrdUEdU_DNAr10_4_1/model.safetensors dist/DNAscent/dnn_models/detect_model_BrdUEdU_DNAr10_4_1/
+          tar -czf DNAscent-macos-arm64.tar.gz -C dist DNAscent
+      - name: Attach tarball to release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.event.release.tag_name }}" DNAscent-macos-arm64.tar.gz --clobber
+
   build:
-    # Each architecture builds on its own native runner; emulating the Rust
-    # build under QEMU takes hours.
+    needs: test
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
     strategy:
       matrix:
         include:
@@ -34,16 +67,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Free up disk space
-        # The CUDA base image plus TensorFlow and all build dependencies produce
-        # a large image, so reclaim space the default runner doesn't need.
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android "/opt/hostedtoolcache/CodeQL"
-          sudo docker image prune --all --force
-
+      - uses: actions/checkout@v4
       - name: Determine version to build
         id: version
         run: |
@@ -52,22 +76,15 @@ jobs:
           else
             echo "version=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
           fi
-
       - name: Lowercase image name
         id: image
-        # Container registries require lowercase image names.
         run: echo "name=${IMAGE_NAME,,}" >> "$GITHUB_OUTPUT"
-
-      - name: Log in to the GitHub Container Registry
-        uses: docker/login-action@v3
+      - uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
+      - uses: docker/setup-buildx-action@v3
       - name: Build and push image by digest
         id: build
         uses: docker/build-push-action@v6
@@ -79,22 +96,18 @@ jobs:
             DNASCENT_VERSION=${{ steps.version.outputs.version }}
             DNASCENT_COMMIT=${{ github.sha }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ steps.image.outputs.name }},push-by-digest=true,name-canonical=true,push=true
-
       - name: Export digest
         run: |
           mkdir -p "${{ runner.temp }}/digests"
           digest="${{ steps.build.outputs.digest }}"
           touch "${{ runner.temp }}/digests/${digest#sha256:}"
-
-      - name: Upload digest
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: digest-${{ matrix.runner }}
           path: ${{ runner.temp }}/digests/*
           retention-days: 1
 
   merge:
-    # Tags one multi-architecture manifest that points at both builds.
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -108,28 +121,20 @@ jobs:
           else
             echo "version=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
           fi
-
       - name: Lowercase image name
         id: image
         run: echo "name=${IMAGE_NAME,,}" >> "$GITHUB_OUTPUT"
-
-      - name: Download digests
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           path: ${{ runner.temp }}/digests
           pattern: digest-*
           merge-multiple: true
-
-      - name: Log in to the GitHub Container Registry
-        uses: docker/login-action@v3
+      - uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
+      - uses: docker/setup-buildx-action@v3
       - name: Create and push manifest
         working-directory: ${{ runner.temp }}/digests
         run: |

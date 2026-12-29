@@ -3,9 +3,8 @@
 
 use crate::common::{fmt_f, get_ext, stoi, throw, vector_mean, ProgressBar, VERSION};
 use crate::data_io::{exe_path, git_commit, io_fail};
-use crate::hts::{aux_b_ints, aux_str, parse_cigar, DenseMap};
+use crate::hts::{aux_b_ints, aux_str, is_reverse, parse_cigar, qname, tid, BamReader, DenseMap, Record};
 use crate::pipeline::run_ordered;
-use rust_htslib::bam::{self, Read as _, Record};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 
@@ -22,7 +21,8 @@ Optional arguments are:
   --markOrigins             writes replication origin locations to a bed file (default: off),
   --markTerminations        writes replication termination locations to a bed file (default: off),
   --markForks               writes replication fork locations to a bed file (default: off),
-  --makeSignatures          writes replication stress signatures to a bed files (default: off).
+  --makeSignatures          writes replication stress signatures to a bed files (default: off),
+  --hsmm                    use continuous-probability 5-state HSMM caller and calibrated stall Bayes factor (default: legacy DBSCAN).
 DNAscent is under active development by the Boemo Group, Department of Pathology, University of Cambridge (https://www.boemogroup.org/).
 Please submit bug reports to GitHub Issues (https://github.com/MBoemo/DNAscent/issues).";
 
@@ -36,6 +36,7 @@ struct Args {
     mark_forks: bool,
     mark_analogues: bool,
     make_signatures: bool,
+    hsmm: bool,
     human_readable: bool,
     threads: u32,
 }
@@ -90,6 +91,7 @@ fn parse_args(argv: &[String]) -> Args {
             "--markForks" => (a.mark_forks, step) = (true, 1),
             "--markAnalogues" => (a.mark_analogues, step) = (true, 1),
             "--makeSignatures" => (a.make_signatures, step) = (true, 1),
+            "--hsmm" => (a.hsmm, step) = (true, 1),
             _ => throw("InvalidOption", format!("Invalid option passed: {flag}")),
         }
         i += step;
@@ -163,48 +165,42 @@ struct KMeans {
     edu_lb: f64,
 }
 
-/// std::min_element; the C++ dereferences end() on an empty cluster, here 0.
-fn min_element(v: &[f64]) -> f64 {
-    let Some(&first) = v.first() else { return 0.0 };
-    v.iter().fold(first, |m, &x| if x < m { x } else { m })
-}
-
-/// twoMeans_fs, returning (centroid, lower bound) of the higher cluster.
+/// twoMeans_fs, returning (centroid, lower bound) of the higher cluster (zero allocations).
 fn two_means(obs: &[f64]) -> (f64, f64) {
     let (mut c1_new, mut c2_new) = (0.01, 0.5);
     let tol = 0.0001;
-    let (mut p1, mut p2) = (Vec::new(), Vec::new());
-    for &x in obs {
-        if (x - c1_new).abs() < (x - c2_new).abs() {
-            p1.push(x)
-        } else {
-            p2.push(x)
-        }
-    }
-    let mut iter = 0;
-    loop {
+    let (mut min1, mut min2) = (0.0, 0.0);
+    for _ in 0..100 {
         let (c1_old, c2_old) = (c1_new, c2_new);
-        let (mut n1, mut n2) = (Vec::with_capacity(p1.len()), Vec::with_capacity(p2.len()));
-        for &x in p1.iter().chain(p2.iter()) {
+        let (mut s1, mut n1, mut s2, mut n2) = (0.0, 0usize, 0.0, 0usize);
+        let (mut m1, mut m2) = (f64::INFINITY, f64::INFINITY);
+        for &x in obs {
             if (x - c1_old).abs() < (x - c2_old).abs() {
-                n1.push(x)
+                s1 += x;
+                n1 += 1;
+                if x < m1 {
+                    m1 = x;
+                }
             } else {
-                n2.push(x)
+                s2 += x;
+                n2 += 1;
+                if x < m2 {
+                    m2 = x;
+                }
             }
         }
-        c1_new = vector_mean(&n1);
-        c2_new = vector_mean(&n2);
-        p1 = n1;
-        p2 = n2;
-        iter += 1;
-        if !(iter < 100 && ((c1_old - c1_new).abs() > tol || (c2_old - c2_new).abs() > tol)) {
+        c1_new = if n1 > 0 { s1 / n1 as f64 } else { f64::NAN };
+        c2_new = if n2 > 0 { s2 / n2 as f64 } else { f64::NAN };
+        min1 = if n1 > 0 { m1 } else { 0.0 };
+        min2 = if n2 > 0 { m2 } else { 0.0 };
+        if !((c1_old - c1_new).abs() > tol || (c2_old - c2_new).abs() > tol) {
             break;
         }
     }
     if c1_new > c2_new {
-        (c1_new, min_element(&p1))
+        (c1_new, min1)
     } else {
-        (c2_new, min_element(&p2))
+        (c2_new, min2)
     }
 }
 
@@ -234,7 +230,7 @@ struct DetRead {
 impl DetRead {
     fn from_bam(rec: &Record, names: &[String]) -> DetRead {
         let cm = parse_cigar(rec);
-        let is_reverse = rec.is_reverse();
+        let rev = is_reverse(rec);
         let mut coords = Vec::new();
         let (mut brdu_rng, mut edu_rng) = ((0usize, 0usize), (0usize, 0usize));
         let mut offset = 0usize;
@@ -255,7 +251,7 @@ impl DetRead {
                             eprintln!("issue in read");
                         }
                         let on_ref = cm.query_to_ref.at(q as usize) as i32;
-                        coords.push(if is_reverse { cm.ref_end - on_ref } else { cm.ref_start + on_ref });
+                        coords.push(if rev { cm.ref_end - on_ref } else { cm.ref_start + on_ref });
                         prev = q.wrapping_add(1);
                     }
                     offset += 1;
@@ -271,7 +267,7 @@ impl DetRead {
         if brdu_rng.1 > probs.len() || edu_rng.1 > probs.len() {
             crate::common::fail(format!(
                 "Malformed modBAM ML tag on read {}: expected at least {} values, found {}.",
-                String::from_utf8_lossy(rec.qname()),
+                String::from_utf8_lossy(qname(rec)),
                 brdu_rng.1.max(edu_rng.1),
                 probs.len()
             ));
@@ -281,25 +277,26 @@ impl DetRead {
         if brdu.len() != coords.len() || edu.len() != coords.len() {
             crate::common::fail(format!(
                 "Malformed modBAM MM/ML tag on read {}: BrdU ({}) / EdU ({}) / coords ({}) length mismatch.",
-                String::from_utf8_lossy(rec.qname()),
+                String::from_utf8_lossy(qname(rec)),
                 brdu.len(),
                 edu.len(),
                 coords.len()
             ));
         }
-        if is_reverse {
+        if rev {
             brdu.reverse();
             edu.reverse();
             coords.reverse();
         }
-        let chrom = names.get(rec.tid() as usize).cloned().unwrap_or_else(|| "*".to_string());
+        let t = tid(rec);
+        let chrom = if t >= 0 { names.get(t as usize).cloned().unwrap_or_else(|| "*".to_string()) } else { "*".to_string() };
         DetRead {
-            id: String::from_utf8_lossy(rec.qname()).into_owned(),
+            id: String::from_utf8_lossy(qname(rec)).into_owned(),
             chrom,
             ref_start: cm.ref_start,
             ref_end: cm.ref_end,
-            strand: if is_reverse { "rev" } else { "fwd" }.into(),
-            is_reverse,
+            strand: if rev { "rev" } else { "fwd" }.into(),
+            is_reverse: rev,
             coords,
             brdu,
             edu,
@@ -393,19 +390,49 @@ fn prefix(v: &[f64]) -> Vec<u32> {
     out
 }
 
-/// DBSCAN_mod: true where the index is not noise.
+/// DBSCAN_mod: true where the index is not noise. O(N) two-pointer scan when sorted.
 fn dbscan(v: &Calls, eps: i32, min_density: f64) -> Vec<bool> {
-    let n = v.pos.len() as i32;
-    (0..n)
-        .map(|i| {
-            let lo = (i - eps).max(0) as usize;
-            let hi = (i + eps).min(n - 1) as usize;
-            let ev = v.pos[i as usize];
-            let (cnt, c, a) = v.range(lo, hi + 1, ev - eps, ev + eps);
-            let min_points = (cnt as f64 * min_density) as i32;
-            (c - a).max(0) >= min_points as i64
-        })
-        .collect()
+    let n = v.pos.len();
+    if !v.sorted {
+        return (0..n as i32)
+            .map(|i| {
+                let lo = (i - eps).max(0) as usize;
+                let hi = (i + eps).min(n as i32 - 1) as usize;
+                let ev = v.pos[i as usize];
+                let (cnt, c, a) = v.range(lo, hi + 1, ev - eps, ev + eps);
+                let min_points = (cnt as f64 * min_density) as i32;
+                (c - a).max(0) >= min_points as i64
+            })
+            .collect();
+    }
+    let eps_u = eps.max(0) as usize;
+    let mut out = Vec::with_capacity(n);
+    let (mut l, mut r) = (0usize, 0usize);
+    for i in 0..n {
+        let ev = v.pos[i];
+        let vmin = ev.saturating_sub(eps);
+        let vmax = ev.saturating_add(eps);
+        let lo = i.saturating_sub(eps_u);
+        let hi_excl = (i + eps_u + 1).min(n);
+        if l < lo {
+            l = lo;
+        }
+        while l < hi_excl && v.pos[l] < vmin {
+            l += 1;
+        }
+        if r < l {
+            r = l;
+        }
+        while r < hi_excl && v.pos[r] <= vmax {
+            r += 1;
+        }
+        let cnt = r - l;
+        let c = v.pc[r] as i64 - v.pc[l] as i64;
+        let a = v.pa[r] as i64 - v.pa[l] as i64;
+        let min_points = (cnt as f64 * min_density) as i32;
+        out.push((c - a).max(0) >= min_points as i64);
+    }
+    out
 }
 
 fn segmentation_trim(v: &Calls, s: usize, e: usize) -> (usize, usize) {
@@ -647,37 +674,442 @@ fn call_ori_term(r: &DetRead, left: &[Seg], right: &[Seg], terms: bool) -> Strin
     out
 }
 
-/// Per-read outputs: main, terminations, origins, left forks, right forks, left/right signatures, BrdU, EdU.
-fn process(r: DetRead, a: &Args, km: &KMeans) -> [String; 9] {
+/// Continuous-probability 5-state HSMM (implemented as an exact O(T) 17-substate minimum-dwell
+/// chain) over 250 bp genomic bins with Empirical Bayes per-read incorporation adaptation.
+/// Macro states: 0=U, 1=P1R, 2=P2R, 3=P1L, 4=P2L. Pulse states have 4 substates (min dwell 1 kb).
+fn hsmm_segment(r: &DetRead, order: &str, km: &KMeans, hr: bool) -> (Vec<Seg>, Vec<Seg>, Vec<Seg>, Vec<Seg>) {
     let n = r.coords.len();
-    let (pe, pb) = (prefix(&r.edu), prefix(&r.brdu));
-    let sorted = r.coords.windows(2).all(|w| w[0] <= w[1]);
-    let edu_v = Calls { pos: &r.coords, pc: &pe, pa: &pb, sorted };
-    let brdu_v = Calls { pos: &r.coords, pc: &pb, pa: &pe, sorted };
+    if n < 20 {
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    }
+    let (p1_vec, p2_vec, g_mu1, g_mu2) = if order == "EdU,BrdU" {
+        (&r.edu, &r.brdu, km.edu.clamp(0.12, 0.85), km.brdu.clamp(0.12, 0.85))
+    } else {
+        (&r.brdu, &r.edu, km.brdu.clamp(0.12, 0.85), km.edu.clamp(0.12, 0.85))
+    };
 
-    let at_least = |x: f64| if 0.1 < x { x } else { 0.1 };
-    let edu_lab = dbscan(&edu_v, 500, at_least(km.edu_lb));
-    let brdu_lab = dbscan(&brdu_v, 500, at_least(km.brdu_lb));
-    let (mut el, mut bl, mut tl) = (vec![0u8; n], vec![0u8; n], vec![0u8; n]);
-    for i in 0..n {
-        match (edu_lab[i], brdu_lab[i]) {
-            (true, false) => el[i] = 1,
-            (false, true) => bl[i] = 1,
-            (false, false) => tl[i] = 1,
+    // Bin calls into contiguous 250 bp genomic windows.
+    struct Bin {
+        s_idx: usize,
+        e_idx: usize, // inclusive
+        s1: f64,
+        s2: f64,
+        n: f64,
+    }
+    let bin_bp = 250;
+    let mut bins: Vec<Bin> = Vec::new();
+    let mut start = 0usize;
+    while start < n {
+        let c0 = r.coords[start];
+        let (mut s1, mut s2, mut cnt) = (0.0, 0.0, 0.0);
+        let mut end = start;
+        while end < n && (r.coords[end] - c0).abs() < bin_bp {
+            let a = p1_vec[end].clamp(0.0, 1.0);
+            let b = p2_vec[end].clamp(0.0, 1.0);
+            let sum = a + b;
+            let (a, b) = if sum > 1.0 { (a / sum, b / sum) } else { (a, b) };
+            s1 += a;
+            s2 += b;
+            cnt += 1.0;
+            end += 1;
+        }
+        bins.push(Bin { s_idx: start, e_idx: end - 1, s1, s2, n: cnt });
+        start = end;
+    }
+    let t_len = bins.len();
+    if t_len < 8 {
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    }
+
+    // Empirical Bayes per-read adaptation of analogue incorporation rates (shrunk toward global KMeans).
+    let bg1 = 0.02f64;
+    let bg2 = 0.02f64;
+    let mut th1 = g_mu1;
+    let mut th2 = g_mu2;
+    let rho = 0.06f64; // overdispersion factor accounting for correlated neighboring calls
+    let bin_ll = |b: &Bin, q1: f64, q2: f64| -> f64 {
+        let q0 = (1.0 - q1 - q2).max(1e-4);
+        let w = b.n / (1.0 + rho * (b.n - 1.0).max(0.0));
+        let f1 = b.s1 / b.n;
+        let f2 = b.s2 / b.n;
+        let f0 = (1.0 - f1 - f2).max(0.0);
+        w * (f1 * q1.ln() + f2 * q2.ln() + f0 * q0.ln())
+    };
+    for _ in 0..2 {
+        let (mut num1, mut den1) = (200.0 * g_mu1, 200.0);
+        let (mut num2, mut den2) = (200.0 * g_mu2, 200.0);
+        for b in &bins {
+            let l0 = bin_ll(b, bg1, bg2);
+            let l1 = bin_ll(b, th1, bg2);
+            let l2 = bin_ll(b, bg1, th2);
+            let m = l0.max(l1).max(l2);
+            let (e0, e1, e2) = ((l0 - m).exp(), (l1 - m).exp(), (l2 - m).exp());
+            let z = e0 + e1 + e2;
+            let (r1, r2) = (e1 / z, e2 / z);
+            num1 += r1 * b.s1;
+            den1 += r1 * b.n;
+            num2 += r2 * b.s2;
+            den2 += r2 * b.n;
+        }
+        th1 = (num1 / den1).clamp(0.10, 0.90);
+        th2 = (num2 / den2).clamp(0.10, 0.90);
+    }
+
+    // 17 substates:
+    //  0: U
+    //  1..=4: P1R (min dwell 4 bins = 1 kb)
+    //  5..=8: P2R
+    //  9..=12: P1L
+    // 13..=16: P2L
+    const S: usize = 17;
+    let neg_inf = f64::NEG_INFINITY;
+    let mut trans = [[neg_inf; S]; S];
+    let stay_u = (0.985f64).ln();
+    let stay_p = (0.94f64).ln();
+    let enter_fork = (0.004f64).ln();
+    let switch_pulse = (0.055f64).ln();
+    let exit_u = (0.045f64).ln();
+    let ori_term_jump = (0.015f64).ln();
+    let partial_enter = (0.0005f64).ln();
+
+    // U transitions
+    trans[0][0] = stay_u;
+    trans[0][1] = enter_fork; // U -> P1R (start rightward fork)
+    trans[0][13] = enter_fork; // U -> P2L (start leftward fork)
+    trans[0][5] = partial_enter; // U -> P2R (partial / gap)
+    trans[0][9] = partial_enter; // U -> P1L (partial / gap)
+
+    // Minimum-dwell chains
+    for base in [1usize, 5, 9, 13] {
+        trans[base][base + 1] = 0.0;
+        trans[base + 1][base + 2] = 0.0;
+        trans[base + 2][base + 3] = 0.0;
+        trans[base + 3][base + 3] = stay_p;
+    }
+    // Pulse-to-pulse and exit transitions (from dwell-satisfied state base + 3)
+    trans[4][5] = switch_pulse; // P1R -> P2R (rightward fork)
+    trans[4][0] = exit_u; // P1R -> U (gap before P2R or orphan)
+    trans[8][0] = exit_u; // P2R -> U (fork ends / stalls)
+    trans[8][13] = ori_term_jump; // P2R -> P2L (termination)
+
+    trans[16][9] = switch_pulse; // P2L -> P1L (leftward fork)
+    trans[16][0] = exit_u; // P2L -> U
+    trans[12][0] = exit_u; // P1L -> U (origin fired pre-pulse or end)
+    trans[12][1] = ori_term_jump; // P1L -> P1R (origin fired during pulse 1)
+
+    let mut dp = [neg_inf; S];
+    // Allow reads to start mid-track in any state (with slight preference for U)
+    dp[0] = 0.0;
+    for s in 1..S {
+        dp[s] = -1.5;
+    }
+    let mut back = vec![[0u8; S]; t_len];
+
+    for (t, b) in bins.iter().enumerate() {
+        let e_u = bin_ll(b, bg1, bg2);
+        let e_p1 = bin_ll(b, th1, bg2);
+        let e_p2 = bin_ll(b, bg1, th2);
+        let emit = [
+            e_u, e_p1, e_p1, e_p1, e_p1, e_p2, e_p2, e_p2, e_p2, e_p1, e_p1, e_p1, e_p1, e_p2, e_p2, e_p2, e_p2,
+        ];
+        if t == 0 {
+            for s in 0..S {
+                dp[s] += emit[s];
+            }
+            continue;
+        }
+        let mut next = [neg_inf; S];
+        for s_to in 0..S {
+            let (mut best_v, mut best_p) = (neg_inf, 0u8);
+            for s_from in 0..S {
+                let tr = trans[s_from][s_to];
+                if tr.is_finite() {
+                    let v = dp[s_from] + tr;
+                    if v > best_v {
+                        best_v = v;
+                        best_p = s_from as u8;
+                    }
+                }
+            }
+            next[s_to] = best_v + emit[s_to];
+            back[t][s_to] = best_p;
+        }
+        dp = next;
+    }
+
+    let mut cur = (0..S).max_by(|&a, &b| dp[a].total_cmp(&dp[b])).unwrap_or(0);
+    let mut states = vec![0u8; t_len];
+    for t in (0..t_len).rev() {
+        states[t] = match cur {
+            0 => 0,
+            1..=4 => 1,   // P1R
+            5..=8 => 2,   // P2R
+            9..=12 => 3,  // P1L
+            13..=16 => 4, // P2L
+            _ => 0,
+        };
+        cur = back[t][cur] as usize;
+    }
+
+    // Collapse into macro runs (state, start_bin, end_bin_inclusive).
+    let mut runs: Vec<(u8, usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < t_len {
+        let st = states[i];
+        let mut j = i;
+        while j + 1 < t_len && states[j + 1] == st {
+            j += 1;
+        }
+        if st != 0 {
+            runs.push((st, i, j));
+        }
+        i = j + 1;
+    }
+
+    let make_seg = |b_lo: usize, b_hi: usize| -> Seg {
+        let li = bins[b_lo].s_idx as i32;
+        let ri = bins[b_hi].e_idx as i32;
+        seg(r.coords[li as usize], li, r.coords[ri as usize], ri)
+    };
+
+    // Emit directional forks directly from HSMM state transitions so P2R -> U -> P1R is never
+    // falsely paired as a leftward fork. Also populate a1/a2 partner counts for BED output.
+    let mut a1_segs: Vec<Seg> = Vec::new();
+    let mut a2_segs: Vec<Seg> = Vec::new();
+    let mut left_forks: Vec<Seg> = Vec::new();
+    let mut right_forks: Vec<Seg> = Vec::new();
+
+    // Collapse runs into segments while preserving macro state (1=P1R, 2=P2R, 3=P1L, 4=P2L).
+    let mut typed_runs: Vec<(u8, Seg)> = Vec::new();
+    for &(st, lo, hi) in &runs {
+        let s = make_seg(lo, hi);
+        if s.rc - s.lc < 900 {
+            continue;
+        }
+        if let Some((prev_st, prev_seg)) = typed_runs.last_mut() {
+            if *prev_st == st && s.lc - prev_seg.rc <= 3000 {
+                prev_seg.rc = s.rc;
+                prev_seg.ri = s.ri;
+                continue;
+            }
+        }
+        typed_runs.push((st, s));
+    }
+
+    let make_fork = |lc: i32, li: i32, rc: i32, ri: i32, tip: i32, an1: f64, an2: f64, in_a1: (i32, i32, i32), in_a2: (i32, i32, i32)| {
+        let mut s = seg(lc, li, rc, ri);
+        s.partners = tip;
+        s.qspan = if hr { -1 } else { query_span(r, lc, rc) };
+        let (b_in_1, e_in_1, att_1) = in_a1;
+        let (b_in_2, e_in_2, att_2) = in_a2;
+        s.sig = [
+            (rc - lc) as f64,
+            an1,
+            an2,
+            b_in_1 as f64 / att_1.max(1) as f64,
+            e_in_1 as f64 / att_1.max(1) as f64,
+            e_in_2 as f64 / att_2.max(1) as f64,
+            b_in_2 as f64 / att_2.max(1) as f64,
+        ];
+        s
+    };
+
+    for idx in 0..typed_runs.len() {
+        let (st, ref s) = typed_runs[idx];
+        match st {
+            1 => {
+                // Rightward fork: P1R followed by P2R within 5 kb
+                if let Some((2, s2)) = typed_runs.get(idx + 1) {
+                    if s2.lc - s.rc < 5000 {
+                        let converged = matches!(typed_runs.get(idx + 2), Some((4, s3)) if s3.lc - s2.rc <= 1000);
+                        let f = make_fork(
+                            s.lc,
+                            s.li,
+                            s2.rc,
+                            s2.ri,
+                            converged as i32,
+                            (s.rc - s.lc) as f64,
+                            (s2.rc - s2.lc) as f64,
+                            count_calls(r, s.li, s.ri),
+                            count_calls(r, s2.li, s2.ri),
+                        );
+                        right_forks.push(f);
+                        let mut p1 = s.clone();
+                        p1.partners = 1;
+                        let mut p2 = s2.clone();
+                        p2.partners = 1;
+                        a1_segs.push(p1);
+                        a2_segs.push(p2);
+                    }
+                }
+            }
+            4 => {
+                // Leftward fork: P2L followed by P1L within 5 kb
+                if let Some((3, s1)) = typed_runs.get(idx + 1) {
+                    if s1.lc - s.rc < 5000 {
+                        let converged = idx > 0 && matches!(typed_runs.get(idx - 1), Some((2, s0)) if s.lc - s0.rc <= 1000);
+                        let f = make_fork(
+                            s.lc,
+                            s.li,
+                            s1.rc,
+                            s1.ri,
+                            converged as i32,
+                            (s1.rc - s1.lc) as f64,
+                            (s.rc - s.lc) as f64,
+                            count_calls(r, s1.li, s1.ri),
+                            count_calls(r, s.li, s.ri),
+                        );
+                        left_forks.push(f);
+                        let mut p2 = s.clone();
+                        p2.partners = 1;
+                        let mut p1 = s1.clone();
+                        p1.partners = 1;
+                        a2_segs.push(p2);
+                        a1_segs.push(p1);
+                    }
+                }
+            }
             _ => {}
         }
     }
-    let edu_raw = segments(&r.coords, &el, &bl, &tl, &edu_v);
-    let brdu_raw = segments(&r.coords, &bl, &el, &tl, &brdu_v);
-    let mut brdu_seg = stitch(&brdu_raw, &edu_raw);
-    let mut edu_seg = stitch(&edu_raw, &brdu_raw);
+    if order == "EdU,BrdU" {
+        (a2_segs, a1_segs, left_forks, right_forks) // (brdu, edu, left, right)
+    } else {
+        (a1_segs, a2_segs, left_forks, right_forks)
+    }
+}
+
+/// Calibrated Beta-Binomial log Bayes factor stall score down to 500 bp from read ends,
+/// using continuous analogue probabilities instead of 0.5 binarization.
+fn call_stalls_hsmm(r: &DetRead, order: &str, left: &mut [Seg], right: &mut [Seg]) {
+    let second = if order == "EdU,BrdU" { &r.brdu } else { &r.edu };
+    let n = r.coords.len();
+    let window_bp = 2000;
+    let min_end_bp = 500;
+    let lbeta = |a: f64, b: f64| -> f64 {
+        // Stirling / Lanczos log-gamma for Beta(a, b) normalization
+        fn lgamma(z: f64) -> f64 {
+            let mut x = z;
+            let mut acc = 0.0;
+            while x < 7.0 {
+                acc -= x.ln();
+                x += 1.0;
+            }
+            let inv = 1.0 / (x * x);
+            acc + (x - 0.5) * x.ln() - x + 0.5 * (2.0 * std::f64::consts::PI).ln()
+                + (1.0 / 12.0 - (1.0 / 360.0 - inv / 1260.0) * inv) / x
+        }
+        lgamma(a) + lgamma(b) - lgamma(a + b)
+    };
+    let sum_window = |tip_coord: i32, lo_bp: i32, hi_bp: i32, tip_idx: usize, forward: bool| -> (f64, f64) {
+        let (mut s, mut cnt) = (0.0, 0.0);
+        if forward {
+            for j in tip_idx..n {
+                let d = r.coords[j] - tip_coord;
+                if d > hi_bp {
+                    break;
+                }
+                if d >= lo_bp {
+                    s += second[j].clamp(0.0, 1.0);
+                    cnt += 1.0;
+                }
+            }
+        } else {
+            for j in (0..=tip_idx).rev() {
+                let d = tip_coord - r.coords[j];
+                if d > hi_bp {
+                    break;
+                }
+                if d >= lo_bp {
+                    s += second[j].clamp(0.0, 1.0);
+                    cnt += 1.0;
+                }
+            }
+        }
+        (s, cnt)
+    };
+
+    for (forks, is_right) in [(right, true), (left, false)] {
+        for s in forks.iter_mut() {
+            if s.partners > 0 {
+                s.score = -1.0;
+                continue;
+            }
+            let tip_idx = (if is_right { s.ri } else { s.li }).clamp(0, n as i32 - 1) as usize;
+            let tip_c = r.coords[tip_idx];
+            let dist_ahead = if is_right { r.ref_end - tip_c } else { tip_c - r.ref_start };
+            let dist_behind = if is_right { tip_c - r.ref_start } else { r.ref_end - tip_c };
+            if dist_ahead < min_end_bp || dist_behind < min_end_bp {
+                s.score = -3.0;
+                continue;
+            }
+            let (s_in, n_in) = sum_window(tip_c, 0, window_bp, tip_idx, !is_right);
+            let (s_out, n_out) = sum_window(tip_c, 1, window_bp, tip_idx, is_right);
+            if n_in < 15.0 || n_out < 15.0 {
+                s.score = -3.0;
+                continue;
+            }
+            let p_in = s_in / n_in;
+            let p_out = s_out / n_out;
+            if p_in < 0.15 || p_in <= p_out {
+                s.score = -2.0;
+                continue;
+            }
+            // Effective independent calls (adjusting for ~4-call autocorrelation)
+            let eff = 0.25;
+            let (k1, m1) = (s_in * eff, n_in * eff);
+            let (k2, m2) = (s_out * eff, n_out * eff);
+            // Log Bayes factor: M1 (independent Beta(1,1) rates) vs M0 (shared Beta(1,1) rate)
+            let l_m1 = lbeta(1.0 + k1, 1.0 + m1 - k1) + lbeta(1.0 + k2, 1.0 + m2 - k2);
+            let l_m0 = lbeta(1.0 + k1 + k2, 1.0 + (m1 + m2) - (k1 + k2));
+            let log_bf = (l_m1 - l_m0).max(0.0);
+            // Map log_bf smoothly into (0, 1] matching DNAscent's stall score scale
+            s.score = 1.0 - (-log_bf / 6.0).exp();
+        }
+    }
+}
+
+/// Per-read outputs: main, terminations, origins, left forks, right forks, left/right signatures, BrdU, EdU.
+fn process(r: DetRead, a: &Args, km: &KMeans) -> [String; 9] {
+    let n = r.coords.len();
+    let (mut brdu_seg, mut edu_seg, hsmm_forks) = if a.hsmm {
+        let (b, e, l, ri) = hsmm_segment(&r, &a.order, km, a.human_readable);
+        (b, e, Some((l, ri)))
+    } else {
+        let (pe, pb) = (prefix(&r.edu), prefix(&r.brdu));
+        let sorted = r.coords.windows(2).all(|w| w[0] <= w[1]);
+        let edu_v = Calls { pos: &r.coords, pc: &pe, pa: &pb, sorted };
+        let brdu_v = Calls { pos: &r.coords, pc: &pb, pa: &pe, sorted };
+
+        let at_least = |x: f64| if 0.1 < x { x } else { 0.1 };
+        let edu_lab = dbscan(&edu_v, 500, at_least(km.edu_lb));
+        let brdu_lab = dbscan(&brdu_v, 500, at_least(km.brdu_lb));
+        let (mut el, mut bl, mut tl) = (vec![0u8; n], vec![0u8; n], vec![0u8; n]);
+        for i in 0..n {
+            match (edu_lab[i], brdu_lab[i]) {
+                (true, false) => el[i] = 1,
+                (false, true) => bl[i] = 1,
+                (false, false) => tl[i] = 1,
+                _ => {}
+            }
+        }
+        let edu_raw = segments(&r.coords, &el, &bl, &tl, &edu_v);
+        let brdu_raw = segments(&r.coords, &bl, &el, &tl, &brdu_v);
+        (stitch(&brdu_raw, &edu_raw), stitch(&edu_raw, &brdu_raw), None)
+    };
 
     let mut o: [String; 9] = Default::default();
     let mut to_forks = false;
     if a.mark_origins || a.mark_terms || a.mark_forks {
-        let (a1, a2) = if a.order == "EdU,BrdU" { (&mut edu_seg, &mut brdu_seg) } else { (&mut brdu_seg, &mut edu_seg) };
-        let (mut left, mut right) = call_forks(&r, a1, a2, a.human_readable);
-        call_stalls(&r, &a.order, &mut left, &mut right);
+        let (left, right) = if let Some((mut l, mut ri)) = hsmm_forks {
+            call_stalls_hsmm(&r, &a.order, &mut l, &mut ri);
+            (l, ri)
+        } else {
+            let (a1, a2) = if a.order == "EdU,BrdU" { (&mut edu_seg, &mut brdu_seg) } else { (&mut brdu_seg, &mut edu_seg) };
+            let (mut left, mut right) = call_forks(&r, a1, a2, a.human_readable);
+            call_stalls(&r, &a.order, &mut left, &mut right);
+            (left, right)
+        };
         for (forks, k) in [(&left, 3), (&right, 4)] {
             for f in forks {
                 o[k] += &format!("{} {} {}\n", r.bed(f.lc, f.rc), f.qspan, fmt_f(f.score));
@@ -917,13 +1349,13 @@ fn hr_reads(path: &str, total: u32) -> impl Iterator<Item = DetRead> + Send {
     })
 }
 
-fn bam_records(path: &str) -> (impl Iterator<Item = Record> + Send, Vec<String>) {
-    let mut reader = bam::Reader::from_path(path).unwrap_or_else(|_| io_fail(path));
-    let names = reader.header().target_names().iter().map(|n| String::from_utf8_lossy(n).into_owned()).collect();
+fn bam_records(path: &str, threads: usize) -> (impl Iterator<Item = Record> + Send, Vec<String>) {
+    let mut reader = BamReader::open(path, threads.min(4)).unwrap_or_else(|_| io_fail(path));
+    let names = reader.target_names();
     let it = std::iter::from_fn(move || {
-        let mut rec = Record::new();
-        match reader.read(&mut rec) {
-            Some(Ok(())) => Some(rec),
+        let mut rec = Record::default();
+        match reader.read_record(&mut rec) {
+            Ok(true) => Some(rec),
             _ => None,
         }
     });
@@ -938,7 +1370,7 @@ pub fn main(argv: &[String]) -> i32 {
     let read_count = if a.human_readable {
         call_fractions_hr(&a.detect, &mut bf, &mut ef)
     } else {
-        let (recs, names) = bam_records(&a.detect);
+        let (recs, names) = bam_records(&a.detect, threads);
         let batch = 20 * threads;
         let mut out = BufWriter::new(std::io::stdout());
         let mut seen = 0usize;
@@ -973,7 +1405,7 @@ pub fn main(argv: &[String]) -> i32 {
     } else {
         print!("Opening bam file... ");
         let _ = std::io::stdout().flush();
-        let (recs, names) = bam_records(&a.detect);
+        let (recs, names) = bam_records(&a.detect, threads);
         let pb = ProgressBar::new(read_count, true);
         let mut progress = 0u32;
         let recs = recs.inspect(move |_| {
@@ -1015,5 +1447,65 @@ mod tests {
         for (lo, hi, a, b) in [(0, 300, 10, 50), (20, 120, 0, 1000), (5, 6, 11, 11), (100, 200, 300, 400)] {
             assert_eq!(s.range(lo, hi, a, b), u.range(lo, hi, a, b));
         }
+    }
+
+    #[test]
+    fn dbscan_sorted_matches_unsorted() {
+        let pos: Vec<i32> = (0..1200).map(|i| i * 4 + (i % 3)).collect();
+        let c: Vec<f64> = (0..1200).map(|i| if (200..600).contains(&i) { 0.8 } else { 0.1 }).collect();
+        let al: Vec<f64> = (0..1200).map(|i| if (700..1000).contains(&i) { 0.8 } else { 0.05 }).collect();
+        let (pc, pa) = (prefix(&c), prefix(&al));
+        let s = Calls { pos: &pos, pc: &pc, pa: &pa, sorted: true };
+        let u = Calls { pos: &pos, pc: &pc, pa: &pa, sorted: false };
+        assert_eq!(dbscan(&s, 500, 0.25), dbscan(&u, 500, 0.25));
+    }
+
+    #[test]
+    fn hsmm_calls_origin_forks_and_near_end_stall() {
+        // 30 kb synthetic read (1 call every 4 bp = 7500 T calls):
+        //   [0, 5000): U
+        //   [5000, 9000): BrdU (P2L)
+        //   [9000, 15000): EdU (P1L + P1R bidirectional origin at 12000)
+        //   [15000, 19000): BrdU (P2R)
+        //   [19000, 23000): U
+        //   [23000, 26000): EdU (P1R)
+        //   [26000, 29100): BrdU (P2R stalling 900 bp before read end 30000!)
+        //   [29100, 30000): U
+        let mut coords = Vec::new();
+        let mut edu = Vec::new();
+        let mut brdu = Vec::new();
+        for k in 0..7500 {
+            let p = k * 4;
+            coords.push(p);
+            let (e, b) = if (5000..9000).contains(&p) || (15000..19000).contains(&p) || (26000..29100).contains(&p) {
+                (0.02, 0.45)
+            } else if (9000..15000).contains(&p) || (23000..26000).contains(&p) {
+                (0.45, 0.02)
+            } else {
+                (0.02, 0.02)
+            };
+            edu.push(e);
+            brdu.push(b);
+        }
+        let read = DetRead {
+            id: "syn1".into(),
+            chrom: "chr1".into(),
+            ref_start: 0,
+            ref_end: 30000,
+            strand: "fwd".into(),
+            is_reverse: false,
+            coords,
+            brdu,
+            edu,
+            ref_to_query: DenseMap::default(),
+        };
+        let km = KMeans { brdu: 0.45, brdu_lb: 0.25, edu: 0.45, edu_lb: 0.25 };
+        let (_, _, mut left, mut right) = hsmm_segment(&read, "EdU,BrdU", &km, true);
+        assert_eq!(left.len(), 1, "expected 1 left fork, got {}", left.len());
+        assert_eq!(right.len(), 2, "expected 2 right forks, got {}", right.len());
+        let origins = call_ori_term(&read, &left, &right, false);
+        assert_eq!(origins.lines().count(), 1, "expected 1 bidirectional origin");
+        call_stalls_hsmm(&read, "EdU,BrdU", &mut left, &mut right);
+        assert!(right[1].score > 0.8, "expected strong stall Bayes factor near read end, got {}", right[1].score);
     }
 }

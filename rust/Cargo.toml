@@ -1,22 +1,25 @@
 [package]
 name = "dnascent"
-version = "4.2.1"
+version = "5.0.0"
 edition = "2021"
 license = "GPL-3.0"
-description = "Rust port of DNAscent: BrdU and EdU detection in Oxford Nanopore reads"
+description = "Rust implementation of DNAscent: BrdU and EdU detection in Oxford Nanopore reads"
 
 [[bin]]
 name = "DNAscent"
 path = "src/main.rs"
 
 [dependencies]
-rust-htslib = { version = "1.0", default-features = false }
-arrow-ipc = "60"
-arrow-array = "60"
-arrow-schema = "60"
+noodles-bam = "0.101"
+noodles-sam = "0.96"
+noodles-bgzf = "0.55"
+noodles-core = "0.21"
+flate2 = { version = "1.2", default-features = false, features = ["zlib-rs"] }
+bstr = "1"
+safetensors = "0.8"
+gemm = { version = "0.19", default-features = false, features = ["std", "x86-v4"] }
 zstd = "0.13"
 rayon = "1.10"
-matrixmultiply = "0.3"
 libloading = "0.8"
 libc = "0.2"
 wgpu = { version = "30", default-features = false, features = ["std", "metal", "vulkan", "wgsl"] }

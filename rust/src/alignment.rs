@@ -658,8 +658,8 @@ fn eventalign_with_scratch(r: &mut Read, total_window: usize, emit_text: bool, v
             let idx_query = r.ref_to_query.at(idx_ref as usize);
             let (lo, hi) = evs[ev_idx];
             if lab == LABEL_M {
-                let level = cfg.pore_model[kmer2index(kmer_strand, k)].0;
-                let calls = r.ref_coord_to_calls.get(&event_coord).copied();
+                let level = if emit_text { cfg.pore_model[kmer2index(kmer_strand, k)].0 } else { 0.0 };
+                let calls = if r.ref_coord_to_calls.is_empty() { None } else { r.ref_coord_to_calls.get(&event_coord).copied() };
                 for raw_i in lo..hi {
                     let scaled = (r.raw[raw_i] - r.scalings.shift) / r.scalings.scale;
                     if emit_text {
@@ -741,27 +741,48 @@ pub enum Outcome {
     DoneText(String),
 }
 
+/// Appends `\t{a}\t{b}` to eventalign match lines whose coordinate appears in `calls`, avoiding a second Viterbi pass in `trainCNN`.
+pub fn annotate_eventalign(raw_text: &str, calls: &std::collections::BTreeMap<u32, (f64, f64)>) -> String {
+    if calls.is_empty() {
+        return raw_text.to_string();
+    }
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(raw_text.len() + calls.len() * 20);
+    for line in raw_text.lines() {
+        out.push_str(line);
+        if !line.starts_with('>') {
+            if let Some(tab) = line.find('\t') {
+                if let Ok(coord) = line[..tab].parse::<u32>() {
+                    // Insertion lines end with "N\t0.000000" (or kmer "NNNNNNNNN") and never receive calls.
+                    let is_ins = line.split('\t').nth(1).is_some_and(|km| km.starts_with('N'));
+                    if !is_ins {
+                        if let Some(&(a, b)) = calls.get(&coord) {
+                            let _ = write!(out, "\t{}\t{}", fmt_f(a), fmt_f(b));
+                        }
+                    }
+                }
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
 pub fn align_main(argv: &[String]) -> i32 {
-    use crate::detect::{load_signal, open_log, passing_records, ref_mismatch_exit, target_names};
+    use crate::detect::{load_signal, open_log, passing_records, ref_mismatch_exit};
     use std::io::Write;
     let a = crate::runargs::parse(argv, ALIGN_HELP, &[]);
     let index = crate::data_io::parse_index(&a.index);
     let reference = crate::data_io::import_reference_pfasta(&a.reference);
     let f = std::fs::File::create(&a.output).unwrap_or_else(|_| crate::common::throw("IOerror", format!("Could not open file: {}", a.output)));
-    let mut out = std::io::BufWriter::new(f);
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, f);
     print!("Opening bam file... ");
-    let reader = rust_htslib::bam::Reader::from_path(&a.bam).unwrap_or_else(|_| crate::common::throw("IOerror", format!("Could not open file: {}", a.bam)));
+    let reader = crate::hts::BamReader::open(&a.bam, a.threads.min(4)).unwrap_or_else(|_| crate::common::throw("IOerror", format!("Could not open file: {}", a.bam)));
     println!("ok.");
     let mut log = open_log(&a.output, ".align.log");
-    let mut total = crate::hts::count_records(&a.bam, a.min_q, a.min_l);
-    // the C++ checks the cap only after each full buffer of passing records
     let buffer = if a.threads <= 4 { a.threads } else { 4 * a.threads };
-    let cap = a.max_reads.map(|m| {
-        total = total.min(m.max(0) as u32);
-        (m.max(0) as usize / buffer + 1) * buffer
-    });
-    let pb = crate::common::ProgressBar::new(total, true);
-    let names = target_names(rust_htslib::bam::Read::header(&reader));
+    let cap = a.max_reads.map(|m| (m.max(0) as usize / buffer + 1) * buffer);
+    let names = reader.target_names();
     let (mut prog, mut failed) = (0u32, 0u32);
     let records = passing_records(reader, a.min_q, a.min_l).take(cap.unwrap_or(usize::MAX));
     let work = |rec| {
@@ -790,10 +811,12 @@ pub fn align_main(argv: &[String]) -> i32 {
             Outcome::Failed => failed += 1,
             Outcome::DoneText(text) => out.write_all(text.as_bytes()).unwrap(),
         }
-        pb.display(prog, failed);
+        if prog % 100 == 0 {
+            let _ = write!(std::io::stdout(), "\rProcessed {prog} reads (failed: {failed})...");
+            let _ = std::io::stdout().flush();
+        }
     });
     out.flush().unwrap();
-    // the C++ returns early, without the final newline, once the cap is passed
     if !a.max_reads.is_some_and(|m| prog as i64 > m as i64) {
         println!();
     }

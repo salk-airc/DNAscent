@@ -1,7 +1,6 @@
-# Apptainer recipe for the same image as the Dockerfile, for machines without Docker.
-# Build from the top of the checkout (no root needed where fakeroot or user namespaces are available):
+# Apptainer recipe for DNAscent 5 (pure-Rust build, zero C HDF5/htslib, zero CUDA toolkit).
 #   apptainer build DNAscent.sif DNAscent.def
-#   apptainer run --nv DNAscent.sif detect -b alignment.bam -r reference.fasta -i index.dnascent -o detect.bam --GPU 0
+#   apptainer run --nv DNAscent.sif detect -b alignment.bam -r reference.fasta -p pod5/ -o detect.bam --GPU 0 -t $(nproc)
 Bootstrap: docker
 From: rust:1.99.1-bookworm
 Stage: build
@@ -9,49 +8,25 @@ Stage: build
 %files
     rust/Cargo.toml /src/rust/Cargo.toml
     rust/Cargo.lock /src/rust/Cargo.lock
-    rust/build.rs /src/rust/build.rs
     rust/src /src/rust/src
 
 %post
     set -e
     export PATH=/usr/local/cargo/bin:$PATH CARGO_HOME=/usr/local/cargo RUSTUP_HOME=/usr/local/rustup
-    apt-get update && apt-get install -y --no-install-recommends libclang-dev
-    mkdir -p /src/hdf5 && cd /src/hdf5
-    curl -fsSL -o hdf5.tar.gz https://support.hdfgroup.org/ftp/HDF5/releases/hdf5-1.8/hdf5-1.8.14/src/hdf5-1.8.14.tar.gz
-    echo "1dbefeeef7f591897c632b2b090db96bb8d35ad035beaa36bc39cb2bc67e0639  hdf5.tar.gz" | sha256sum -c -
-    tar -xzf hdf5.tar.gz --strip-components=1
-    # HDF5 1.8.14's config.guess predates aarch64
-    cp /usr/share/misc/config.guess /usr/share/misc/config.sub bin/
-    ./configure --prefix=/opt/hdf5 --enable-threadsafe --disable-shared --with-pic
-    make -j"$(nproc)" && make install
-    mkdir -p /opt/vbz && cd /opt/vbz
-    arch="$(uname -m)"
-    case "$arch" in
-        x86_64) sum=3d55d28cbc15e11c80b338a7ac18d9b84adb22de0c6a2dcc5e7007bdb62a6404 ;;
-        aarch64) sum=3bffcff6baf0f53d754e3326231db5fd675a16b61e432f6dc6853635c9593968 ;;
-        *) echo "no VBZ plugin for $arch" >&2; exit 1 ;;
-    esac
-    curl -fsSL -o vbz.tar.gz "https://github.com/nanoporetech/vbz_compression/releases/download/v1.0.1/ont-vbz-hdf-plugin-1.0.1-Linux-$arch.tar.gz"
-    echo "$sum  vbz.tar.gz" | sha256sum -c -
-    tar -xzf vbz.tar.gz --strip-components=1
-    cd /src/rust && DNASCENT_HDF5_STATIC=/opt/hdf5/lib cargo build --release --locked
+    cd /src/rust && cargo build --release --locked
 
 Bootstrap: docker
-From: ubuntu:26.04
+From: ubuntu:24.04
 Stage: final
 
 %files from build
     /src/rust/target/release/DNAscent /app/DNAscent/bin/DNAscent
-    /opt/vbz/usr/local/hdf5/lib/plugin /app/vbz
 
 %files
     pore_models /app/DNAscent/pore_models
-    dnn_models /app/DNAscent/dnn_models
+    dnn_models/detect_model_BrdUEdU_DNAr10_4_1/model.safetensors /app/DNAscent/dnn_models/detect_model_BrdUEdU_DNAr10_4_1/model.safetensors
 
 %post
-    # Vulkan loader and Mesa drivers for --GPU on AMD, Intel and (through Venus) Apple GPUs. NVIDIA GPUs use CUDA from the host driver; the ICD
-    # manifest and libXext let Vulkan reach them too when the host driver's libGLX_nvidia is mounted (apptainer --nv).
-    # procps gives Nextflow the ps it needs to measure tasks.
     apt-get update && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers libxext6 procps && rm -rf /var/lib/apt/lists/*
     mkdir -p /etc/vulkan/icd.d && echo '{"file_format_version": "1.0.1", "ICD": {"library_path": "libGLX_nvidia.so.0", "api_version": "1.3"}}' > /etc/vulkan/icd.d/nvidia_icd.json
     printf '#!/bin/sh\ncommand -v "$1" >/dev/null 2>&1 && exec "$@"\nexec /app/DNAscent/bin/DNAscent "$@"\n' > /usr/local/bin/dnascent-entry
@@ -59,7 +34,6 @@ Stage: final
 
 %environment
     export PATH=/app/DNAscent/bin:$PATH
-    export HDF5_PLUGIN_PATH=/app/vbz
     export NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics
 
 %runscript

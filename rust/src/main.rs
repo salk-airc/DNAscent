@@ -4,7 +4,6 @@ mod common;
 mod data_io;
 mod detect;
 mod events;
-mod fast5;
 mod fork_sense;
 mod gpu;
 mod hts;

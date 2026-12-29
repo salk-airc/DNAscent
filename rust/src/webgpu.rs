@@ -1,21 +1,18 @@
-//! The detect CNN on non-NVIDIA GPUs through wgpu: Vulkan (AMD, Intel) or Metal (Apple). Same network, buffers and
-//! batch layout as the CUDA device in gpu.rs; the kernels in src/kernels.wgsl port src/kernels.cu.
+//! The detect CNN on non-NVIDIA GPUs through wgpu (Vulkan on AMD/Intel, Metal on Apple Silicon).
+//! Uses folded-BN weights, cooperative gru_embed, shared-memory dwconv, and halo-reusing conv.
 
 use crate::cnn::{Model, RAWDEPTH};
 use crate::gpu::{Backend, Res, ROWS};
 use std::collections::HashMap;
 
 const WGSL: &str = include_str!("kernels.wgsl");
-// kernels.wgsl hardcodes CORE = ROWS * 20, RES = ROWS * 21, VALID = ROWS * 22
 const _: () = assert!(ROWS == 65536);
 const KERNELS: [&str; 4] = ["gru_embed", "dwconv", "dense_softmax", "conv"];
 const GRU: usize = 0;
 const DW: usize = 1;
 const DENSE: usize = 2;
 const CONV: usize = 3;
-/// Parameter slots per batch; a forward pass uses about 70.
 const SLOTS: usize = 256;
-/// Activation buffers: x, four [ROWS, 256] work buffers, out.
 const X: usize = 0;
 const OUT: usize = 5;
 
@@ -34,10 +31,6 @@ struct Sep {
     dw: u32,
     pw: u32,
     b: u32,
-}
-struct Bn {
-    sc: u32,
-    of: u32,
 }
 
 struct Dispatch {
@@ -64,13 +57,11 @@ pub struct Device {
     gru: u32,
     ec: u32,
     er: u32,
-    conv1: (Conv, Bn),
-    blocks: Vec<(Vec<(Sep, Bn)>, (Conv, Bn))>,
-    conv2: (Conv, Bn),
-    conv3: (Conv, Bn),
+    conv1: Conv,
+    blocks: Vec<(Vec<Sep>, Conv)>,
+    conv2: Conv,
+    conv3: Conv,
     conv4: Conv,
-    ones: u32,
-    zeros: u32,
     dense_w: u32,
     dense_b: u32,
     list: Vec<Dispatch>,
@@ -82,7 +73,6 @@ fn bytes<T>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }
 
-/// Runs a future that wgpu completes on its own (native backends resolve adapter and device requests immediately).
 fn block_on<F: std::future::Future>(f: F) -> F::Output {
     let mut f = std::pin::pin!(f);
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -95,30 +85,44 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
 }
 
 impl Device {
-    /// The `ordinal`-th hardware adapter wgpu finds (software renderers excluded).
     pub fn new(m: &Model, ordinal: i32) -> Result<Device, String> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::VULKAN | wgpu::Backends::METAL, ..wgpu::InstanceDescriptor::new_without_display_handle() });
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN | wgpu::Backends::METAL,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
         let adapters: Vec<_> = block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN | wgpu::Backends::METAL))
             .into_iter()
             .filter(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
             .collect();
-        let adapter = usize::try_from(ordinal).ok().and_then(|i| adapters.get(i)).ok_or_else(|| format!("no Vulkan or Metal GPU {ordinal} ({} found)", adapters.len()))?;
+        let adapter = usize::try_from(ordinal)
+            .ok()
+            .and_then(|i| adapters.get(i))
+            .ok_or_else(|| format!("no Vulkan or Metal GPU {ordinal} ({} found)", adapters.len()))?;
         let info = adapter.get_info();
         let name = format!("{} ({:?})", info.name, info.backend);
         let limits = adapter.limits();
         if (limits.max_storage_buffer_binding_size as usize) < ROWS * 256 * 4 || limits.max_compute_invocations_per_workgroup < 256 {
             return Err(format!("{name}: buffer or workgroup limits too small"));
         }
-        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: limits.clone(), ..Default::default() })).map_err(|e| format!("{name}: {e}"))?;
-        // every index in the kernels stays inside its buffer (the CUDA kernels have no checks either); the bounds checks
-        // wgpu adds by default cost several times the kernel time
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: limits.clone(),
+            ..Default::default()
+        }))
+        .map_err(|e| format!("{name}: {e}"))?;
         let module = unsafe {
-            device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(WGSL.into()) }, wgpu::ShaderRuntimeChecks::unchecked())
+            device.create_shader_module_trusted(
+                wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(WGSL.into()) },
+                wgpu::ShaderRuntimeChecks::unchecked(),
+            )
         };
         let storage = |b: u32, ro: bool| wgpu::BindGroupLayoutEntry {
             binding: b,
             visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: ro }, has_dynamic_offset: false, min_binding_size: None },
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: ro },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
             count: None,
         };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -127,7 +131,11 @@ impl Device {
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(32) },
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(32),
+                    },
                     count: None,
                 },
                 storage(1, true),
@@ -136,7 +144,11 @@ impl Device {
                 storage(4, false),
             ],
         });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
         let pipes = KERNELS
             .iter()
             .map(|k| {
@@ -145,23 +157,25 @@ impl Device {
                     layout: Some(&pl),
                     module: &module,
                     entry_point: Some(k),
-                    // the kernels fill their workgroup arrays before reading them; wgpu's zero fill also crashes or hangs
-                    // Mesa's Venus driver on Apple GPUs (Podman's libkrun VM)
                     compilation_options: wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: false, ..Default::default() },
                     cache: None,
                 })
             })
             .collect();
 
-        // every weight tensor in one buffer, addressed by element offset
         let mut wv: Vec<f32> = Vec::new();
         let put = |wv: &mut Vec<f32>, v: &[f32]| -> u32 {
             let o = wv.len() as u32;
             wv.extend_from_slice(v);
             o
         };
-        let conv = |wv: &mut Vec<f32>, c: &crate::cnn::Conv| Conv { k: c.k, cin: c.cin, cout: c.cout, w: put(wv, &c.w), b: put(wv, &c.b) };
-        let bn = |wv: &mut Vec<f32>, b: &crate::cnn::Bn| Bn { sc: put(wv, &b.scale), of: put(wv, &b.offset) };
+        let conv = |wv: &mut Vec<f32>, c: &crate::cnn::Conv| Conv {
+            k: c.k,
+            cin: c.cin,
+            cout: c.cout,
+            w: put(wv, &c.w),
+            b: put(wv, &c.b),
+        };
         let mut gru = Vec::with_capacity(2544);
         for v in [&m.gru1.w, &m.gru1.bi, &m.gru1.br, &m.gru1.u, &m.gru2.w, &m.gru2.bi, &m.gru2.br, &m.gru2.u] {
             gru.extend_from_slice(v);
@@ -170,25 +184,31 @@ impl Device {
         let gru = put(&mut wv, &gru);
         let ec = put(&mut wv, &m.emb_core);
         let er = put(&mut wv, &m.emb_res);
-        let conv1 = (conv(&mut wv, &m.conv1.0), bn(&mut wv, &m.conv1.1));
-        let conv2 = (conv(&mut wv, &m.conv2.0), bn(&mut wv, &m.conv2.1));
-        let conv3 = (conv(&mut wv, &m.conv3.0), bn(&mut wv, &m.conv3.1));
+        let conv1 = conv(&mut wv, &m.conv1);
+        let conv2 = conv(&mut wv, &m.conv2);
+        let conv3 = conv(&mut wv, &m.conv3);
         let conv4 = conv(&mut wv, &m.conv4);
         let mut blocks = Vec::new();
         for blk in &m.blocks {
             let mut seps = Vec::new();
-            for (s, b) in &blk.seps {
-                let sep = Sep { k: s.k, cin: s.cin, cout: s.cout, dw: put(&mut wv, &s.dw), pw: put(&mut wv, &s.pw), b: put(&mut wv, &s.b) };
-                seps.push((sep, bn(&mut wv, b)));
+            for s in &blk.seps {
+                seps.push(Sep {
+                    k: s.k,
+                    cin: s.cin,
+                    cout: s.cout,
+                    dw: put(&mut wv, &s.dw),
+                    pw: put(&mut wv, &s.pw),
+                    b: put(&mut wv, &s.b),
+                });
             }
-            blocks.push((seps, (conv(&mut wv, &blk.short.0), bn(&mut wv, &blk.short.1))));
+            blocks.push((seps, conv(&mut wv, &blk.short)));
         }
-        let ones = put(&mut wv, &[1.0; 64]);
-        let zeros = put(&mut wv, &[0.0; 64]);
         let dense_w = put(&mut wv, &m.dense_w);
         let dense_b = put(&mut wv, &m.dense_b);
 
-        let buffer = |size: usize, usage: wgpu::BufferUsages| device.create_buffer(&wgpu::BufferDescriptor { label: None, size: size as u64, usage, mapped_at_creation: false });
+        let buffer = |size: usize, usage: wgpu::BufferUsages| {
+            device.create_buffer(&wgpu::BufferDescriptor { label: None, size: size as u64, usage, mapped_at_creation: false })
+        };
         let st = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
         let weights = buffer(wv.len() * 4, st);
         queue.write_buffer(&weights, 0, bytes(&wv));
@@ -217,8 +237,6 @@ impl Device {
             conv2,
             conv3,
             conv4,
-            ones,
-            zeros,
             dense_w,
             dense_b,
             list: Vec::new(),
@@ -227,51 +245,47 @@ impl Device {
         })
     }
 
-    /// A kernel over `n` items in 256-wide workgroups, as a 2D grid within the 65535-per-dimension limit.
-    fn flat(&mut self, kernel: usize, src: usize, dst: usize, n: usize, p: [u32; 8]) {
-        if n == 0 {
-            return;
-        }
-        let g = n.div_ceil(256);
-        let gx = g.min(65535);
-        self.list.push(Dispatch { kernel, src, dst, groups: (gx as u32, g.div_ceil(gx) as u32), p });
-    }
-
-    /// One dispatch: y [rows, cout] = the k-tap convolution of x [rows, cin] with the weights at `w`, then bias, batch norm
-    /// (sc, of) and tanh if act, on rows holding a position and 0 on gap rows. With res, y = tanh(y + that) instead: the
-    /// block's residual add, in place.
     #[allow(clippy::too_many_arguments)]
-    fn conv(&mut self, x: usize, w: u32, k: usize, cin: usize, cout: usize, b: u32, bn: (u32, u32), act: bool, res: bool, y: usize, rows: usize) {
+    fn conv(&mut self, x: usize, w: u32, k: usize, cin: usize, cout: usize, b: u32, act: bool, res: bool, y: usize, rows: usize) {
         let f = k as u32 | (act as u32) << 8 | (res as u32) << 9;
-        let p = [b, w, bn.0, rows as u32, cout as u32, cin as u32, f, bn.1];
+        let p = [b, w, 0, rows as u32, cout as u32, cin as u32, f, 0];
         self.list.push(Dispatch { kernel: CONV, src: x, dst: y, groups: ((cout / 64) as u32, rows.div_ceil(64) as u32), p });
     }
 
-    fn full(&mut self, c: &Conv, bn: (u32, u32), act: bool, res: bool, x: usize, y: usize, rows: usize) {
-        self.conv(x, c.w, c.k, c.cin, c.cout, c.b, bn, act, res, y, rows);
+    fn full(&mut self, c: &Conv, act: bool, res: bool, x: usize, y: usize, rows: usize) {
+        self.conv(x, c.w, c.k, c.cin, c.cout, c.b, act, res, y, rows);
     }
 
-    /// Records the network over `rows` rows; result in acts[OUT] as [rows, 3]. As gpu.rs forward, except that the block
-    /// output is added into the last separable layer's buffer in place (a kernel here binds one buffer to read).
     fn forward(&mut self, rows: usize) {
         let r = rows as u32;
-        self.list.push(Dispatch { kernel: GRU, src: 1, dst: X, groups: (rows.div_ceil(128) as u32, 1), p: [0, self.gru, self.ec, r, 0, 0, 0, self.er] });
+        self.list.push(Dispatch {
+            kernel: GRU,
+            src: 1,
+            dst: X,
+            groups: (rows.div_ceil(16) as u32, 1),
+            p: [0, self.gru, self.ec, r, 0, 0, 0, self.er],
+        });
         let (mut y, mut a, mut b, t) = (1, 2, 3, 4);
-        let (c1, bn1) = (self.conv1.0, (self.conv1.1.sc, self.conv1.1.of));
-        self.full(&c1, bn1, true, false, X, y, rows);
+        let c1 = self.conv1;
+        self.full(&c1, true, false, X, y, rows);
         for bi in 0..self.blocks.len() {
             let mut cur = y;
             for i in 0..self.blocks[bi].0.len() {
-                let (sp, bn) = &self.blocks[bi].0[i];
-                let (k, cin, cout, dw, pw, bb, bn) = (sp.k, sp.cin, sp.cout, sp.dw, sp.pw, sp.b, (bn.sc, bn.of));
-                self.flat(DW, cur, t, rows * cin, [0, dw, 0, r, cin as u32, k as u32, 0, 0]);
-                self.conv(t, pw, 1, cin, cout, bb, bn, i < 5, false, a, rows);
+                let sp = &self.blocks[bi].0[i];
+                let (k, cin, cout, dw, pw, bb) = (sp.k, sp.cin, sp.cout, sp.dw, sp.pw, sp.b);
+                self.list.push(Dispatch {
+                    kernel: DW,
+                    src: cur,
+                    dst: t,
+                    groups: ((cin / 64) as u32, rows.div_ceil(64) as u32),
+                    p: [0, dw, 0, r, cin as u32, k as u32, 0, 0],
+                });
+                self.conv(t, pw, 1, cin, cout, bb, i < 5, false, a, rows);
                 cur = a;
                 std::mem::swap(&mut a, &mut b);
             }
-            let (short, sbn) = (self.blocks[bi].1 .0, (self.blocks[bi].1 .1.sc, self.blocks[bi].1 .1.of));
-            self.full(&short, sbn, false, true, y, cur, rows);
-            // cur (the block output) becomes y; the old y buffer is free for the next block's ping-pong
+            let short = self.blocks[bi].1;
+            self.full(&short, false, true, y, cur, rows);
             if cur == b {
                 b = y;
             } else {
@@ -279,13 +293,19 @@ impl Device {
             }
             y = cur;
         }
-        let (c2, bn2) = (self.conv2.0, (self.conv2.1.sc, self.conv2.1.of));
-        self.full(&c2, bn2, true, false, y, a, rows);
-        let (c3, bn3) = (self.conv3.0, (self.conv3.1.sc, self.conv3.1.of));
-        self.full(&c3, bn3, true, false, a, b, rows);
-        let (c4, id) = (self.conv4, (self.ones, self.zeros));
-        self.full(&c4, id, false, false, b, a, rows);
-        self.list.push(Dispatch { kernel: DENSE, src: a, dst: OUT, groups: (rows.div_ceil(128) as u32, 1), p: [0, self.dense_w, self.dense_b, r, 0, 0, 0, 0] });
+        let c2 = self.conv2;
+        self.full(&c2, true, false, y, a, rows);
+        let c3 = self.conv3;
+        self.full(&c3, true, false, a, b, rows);
+        let c4 = self.conv4;
+        self.full(&c4, false, false, b, a, rows);
+        self.list.push(Dispatch {
+            kernel: DENSE,
+            src: a,
+            dst: OUT,
+            groups: (rows.div_ceil(128) as u32, 1),
+            p: [0, self.dense_w, self.dense_b, r, 0, 0, 0, 0],
+        });
     }
 
     fn group(&mut self, src: usize, dst: usize) {
@@ -296,7 +316,14 @@ impl Device {
             label: None,
             layout: &self.layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.params, offset: 0, size: wgpu::BufferSize::new(32) }) },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.params,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(32),
+                    }),
+                },
                 wgpu::BindGroupEntry { binding: 1, resource: self.weights.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: self.inp.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: self.acts[src].as_entire_binding() },

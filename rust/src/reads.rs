@@ -1,7 +1,6 @@
 use crate::common::reverse_complement;
 use crate::data_io::{base_index, IndexEntry};
-use crate::hts::{aux_b_ints, aux_int, aux_str, parse_cigar, query_sequence, DenseMap};
-use rust_htslib::bam::record::{Aux, AuxArray, Record};
+use crate::hts::{append_mod_bam_tags, aux_int, aux_str, is_reverse, parse_cigar, qname, query_sequence, tid, DenseMap, Record};
 use std::collections::{BTreeMap, HashMap};
 
 pub const RAWDEPTH: usize = 20;
@@ -21,7 +20,6 @@ pub struct Event {
     pub raw_hi: usize,
 }
 
-/// Embedding index of a run of bases: base-4 number plus one (zero is the padding row).
 fn bases_index(bases: &[u8]) -> u32 {
     let mut r = 0u32;
     for &b in bases {
@@ -30,13 +28,11 @@ fn bases_index(bases: &[u8]) -> u32 {
     r + 1
 }
 
-/// One reference position that eventalign gave signal to, as the CNN takes it.
 pub struct AlignedPosition<'a> {
     pub coord: u32,
     pub kmer: [u8; 9],
     pub query_idx: u32,
     pub ref_idx: u32,
-    /// The position's first RAWDEPTH signal samples, zero-padded.
     pub signal: &'a [f32],
 }
 
@@ -49,13 +45,9 @@ impl AlignedPosition<'_> {
     }
 }
 
-/// The reference positions of one read that have signal, keyed by reference coordinate. A read's coordinates are one
-/// contiguous range, so this is a table indexed by coordinate - base holding what the CNN reads: the k-mer and indices
-/// from the position's first sample, and its first RAWDEPTH samples in single precision.
 #[derive(Default)]
 pub struct AlignedPositions {
     base: u32,
-    /// Samples kept per coordinate (at most RAWDEPTH); 0 means the position has none.
     kept: Vec<u8>,
     meta: Vec<([u8; 9], u32, u32)>,
     signal: Vec<f32>,
@@ -71,6 +63,9 @@ impl AlignedPositions {
             self.signal = vec![0.0; span * RAWDEPTH];
         }
         let slot = (coord - self.base) as usize;
+        if slot >= self.kept.len() {
+            return;
+        }
         let n = self.kept[slot] as usize;
         if n == 0 {
             self.meta[slot] = (kmer[..9].try_into().unwrap(), query_idx, ref_idx);
@@ -82,7 +77,6 @@ impl AlignedPositions {
         }
     }
 
-    /// Number of positions that have signal.
     pub fn len(&self) -> usize {
         self.present
     }
@@ -92,7 +86,48 @@ impl AlignedPositions {
             return None;
         }
         let (kmer, query_idx, ref_idx) = self.meta[slot];
-        Some(AlignedPosition { coord: self.base + slot as u32, kmer, query_idx, ref_idx, signal: &self.signal[slot * RAWDEPTH..(slot + 1) * RAWDEPTH] })
+        Some(AlignedPosition {
+            coord: self.base + slot as u32,
+            kmer,
+            query_idx,
+            ref_idx,
+            signal: &self.signal[slot * RAWDEPTH..(slot + 1) * RAWDEPTH],
+        })
+    }
+}
+
+pub enum ReadSource<'a> {
+    Index(&'a HashMap<String, IndexEntry>),
+    Pod5Dir {
+        dir: &'a str,
+        compact: &'a crate::pod5::CompactPod5Index,
+    },
+}
+
+impl<'a> ReadSource<'a> {
+    pub fn lookup(&self, read_id: &str, record: &Record) -> Option<(String, usize, usize)> {
+        match self {
+            ReadSource::Index(idx) => idx.get(read_id).map(|e| (e.filepath.clone(), e.batch_index, e.row_index)),
+            ReadSource::Pod5Dir { dir, compact } => {
+                if let Some(u) = crate::pod5::parse_uuid(read_id) {
+                    if let Some(&(fi, bi, row)) = compact.map.get(&u) {
+                        return Some((compact.files[fi as usize].clone(), bi as usize, row as usize));
+                    }
+                }
+                if let Some(fname) = aux_str(record, b"fn") {
+                    if !fname.is_empty() {
+                        let p = std::path::Path::new(dir).join(&fname);
+                        if p.exists() {
+                            let ps = p.to_string_lossy().into_owned();
+                            if let Some((bi, row)) = crate::pod5::resolve_read_in_file(&ps, read_id) {
+                                return Some((ps, bi, row));
+                            }
+                        }
+                    }
+                }
+                None
+            }
+        }
     }
 }
 
@@ -123,7 +158,6 @@ pub struct Read {
     pub signal_trim: i64,
     pub ref_coord_to_ap: AlignedPositions,
     pub ref_coord_to_calls: BTreeMap<u32, (f64, f64)>,
-    pub query_index_to_calls: BTreeMap<u32, (f64, f64)>,
     pub pod5_batch: usize,
     pub pod5_row: usize,
     pub missing: bool,
@@ -132,7 +166,11 @@ pub struct Read {
 
 impl Read {
     pub fn new(record: Record, target_names: &[String], index: &HashMap<String, IndexEntry>, reference: &HashMap<String, String>) -> Read {
-        let read_id = String::from_utf8_lossy(record.qname()).into_owned();
+        Self::new_from_source(record, target_names, &ReadSource::Index(index), reference)
+    }
+
+    pub fn new_from_source(record: Record, target_names: &[String], source: &ReadSource<'_>, reference: &HashMap<String, String>) -> Read {
+        let read_id = String::from_utf8_lossy(qname(&record)).into_owned();
         let mut read_id_fetch = read_id.clone();
         let signal_length = aux_int(&record, b"ns").unwrap_or(-1);
         let signal_trim = aux_int(&record, b"ts").unwrap_or(0);
@@ -147,14 +185,14 @@ impl Read {
             }
         }
         let m = parse_cigar(&record);
-        let tid = record.tid();
-        let reference_mapped_to = if tid >= 0 && (tid as usize) < target_names.len() {
-            target_names[tid as usize].clone()
+        let t = tid(&record);
+        let reference_mapped_to = if t >= 0 && (t as usize) < target_names.len() {
+            target_names[t as usize].clone()
         } else {
             String::new()
         };
-        let (filename, pod5_batch, pod5_row, missing) = match index.get(&read_id_fetch) {
-            Some(e) => (e.filepath.clone(), e.batch_index, e.row_index, false),
+        let (filename, pod5_batch, pod5_row, missing) = match source.lookup(&read_id_fetch, &record) {
+            Some((f, b, row)) => (f, b, row, false),
             None => (String::new(), 0, 0, true),
         };
         let mut r = Read {
@@ -183,7 +221,6 @@ impl Read {
             signal_trim,
             ref_coord_to_ap: AlignedPositions::default(),
             ref_coord_to_calls: BTreeMap::new(),
-            query_index_to_calls: BTreeMap::new(),
             pod5_batch,
             pod5_row,
             missing,
@@ -195,11 +232,11 @@ impl Read {
             return r;
         };
         let cb = contig.as_bytes();
-        let s = (r.ref_start as usize).min(cb.len());
-        let e = (r.ref_start as usize + (r.ref_end - r.ref_start) as usize).min(cb.len());
+        let s = (r.ref_start.max(0) as usize).min(cb.len());
+        let e = (r.ref_end.max(0) as usize).min(cb.len());
         r.reference_seq = cb[s..e].to_vec();
-        r.basecall = query_sequence(&r.record).into_bytes();
-        if r.record.is_reverse() {
+        r.basecall = query_sequence(&r.record);
+        if is_reverse(&r.record) {
             r.basecall = reverse_complement(std::str::from_utf8(&r.basecall).unwrap()).into_bytes();
             r.reference_seq = reverse_complement(std::str::from_utf8(&r.reference_seq).unwrap()).into_bytes();
             r.is_reverse = true;
@@ -213,7 +250,6 @@ impl Read {
         self.ref_coord_to_ap.add(self.ref_start as u32, span, kmer, ref_pos, query_idx, ref_idx, sig);
     }
 
-    /// Aligned positions in strand order (reference order for fwd, reversed for rev).
     pub fn positions(&self) -> Box<dyn Iterator<Item = AlignedPosition<'_>> + '_> {
         let ap = &self.ref_coord_to_ap;
         let slots = 0..ap.kept.len();
@@ -224,67 +260,9 @@ impl Read {
         }
     }
 
-    pub fn write_mod_bam_tag(&mut self) {
-        let mut existing_mm = String::new();
-        if let Ok(Aux::String(s)) = self.record.aux(b"MM") {
-            existing_mm = s.to_string();
-            let _ = self.record.remove_aux(b"MM");
-        }
-        let mut field_brdu = String::from("N+b?");
-        let mut field_edu = String::from("N+e?");
-        let mut brdu = Vec::with_capacity(self.query_index_to_calls.len());
-        let mut edu = Vec::with_capacity(self.query_index_to_calls.len());
-        let mut prev: u32 = 0;
-        for (&q, &(e, b)) in &self.query_index_to_calls {
-            let delta = q.wrapping_sub(prev);
-            field_brdu.push(',');
-            field_brdu.push_str(&delta.to_string());
-            field_edu.push(',');
-            field_edu.push_str(&delta.to_string());
-            prev = q + 1;
-            edu.push((e * 255.0) as u8);
-            brdu.push((b * 255.0) as u8);
-        }
-        let mm = format!("{existing_mm}{field_brdu};{field_edu};");
-        self.record.push_aux(b"MM", Aux::String(&mm)).unwrap();
-        let mut probs: Vec<u8> = Vec::new();
-        if let Some(v) = aux_b_ints(&self.record, b"ML") {
-            probs.extend(v.iter().map(|&x| x as u8));
-            let _ = self.record.remove_aux(b"ML");
-        }
-        probs.extend_from_slice(&brdu);
-        probs.extend_from_slice(&edu);
-        self.record.push_aux(b"ML", Aux::ArrayU8(AuxArray::from(&probs[..]))).unwrap();
-    }
-}
-
-/// Dorado signal slicing (ns/ts tags, plus sp for split reads), as in pod5_getSignal/fast5_getSignal.
-#[allow(dead_code)]
-pub fn trim_dorado(r: &mut Read) {
-    if r.signal_length > 0 {
-        let split = r.read_id != r.read_id_fetch;
-        let (start, end) = if split {
-            (r.signal_start_coord + r.signal_trim, r.signal_start_coord + r.signal_length)
-        } else {
-            (r.signal_trim, r.signal_length)
-        };
-        if start < 0 || start as usize >= r.raw.len() || end as usize > r.raw.len() || end <= start {
-            // split tags (sp/ns/ts) inconsistent with the parent signal would slice the wrong samples
-            let tags = if split { format!("sp={}, ", r.signal_start_coord) } else { String::new() };
-            eprintln!(
-                "Warning: {}signal bounds out of range for readID {} ({tags}ns={}, ts={}, {}signal length={}). Skipping read.",
-                if split { "split-read " } else { "" },
-                r.read_id,
-                r.signal_length,
-                r.signal_trim,
-                if split { "parent " } else { "" },
-                r.raw.len()
-            );
-            r.raw.clear();
-            r.qc_passed = false;
-            return;
-        }
-        r.raw.drain(..start as usize);
-        r.raw.truncate((end - start) as usize);
+    /// Writes BrdU and EdU `MM`/`ML` tags from `(query_idx, edu, brdu)` pairs (sorted by `query_idx`).
+    pub fn write_mod_bam_calls(&mut self, calls: &mut [(u32, f64, f64)]) {
+        calls.sort_unstable_by_key(|c| c.0);
+        append_mod_bam_tags(&mut self.record, calls);
     }
 }

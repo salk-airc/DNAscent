@@ -1,30 +1,39 @@
-//! `DNAscent detect` (detect.cpp): CNN (default) or HMM calls of BrdU and EdU per read.
+//! `DNAscent detect`: BrdU and EdU calling per read via v4 CNN, v5 distilled T-only student, or HMM.
+//! Supports direct POD5 directory input (`-p/--pod5`, no `index.dnascent` needed), POD5-order bucketing
+//! (`--reorder-by-pod5`), Dorado move-table fast alignment (`--use-moves`), stdin streaming (`-b -`),
+//! lightweight read manifests (`--manifest`), and single-pass `detect + forkSense` streaming.
 
 use crate::alignment::{eventalign, Gauss};
-use crate::cnn::{Net, RAWDEPTH};
-use crate::common::{fmt_f, get_ext, reverse_complement, stoi, strip_extension, throw, ProgressBar, VERSION};
+use crate::cnn::{Net, StudentV5, RAWDEPTH};
+use crate::common::{fmt_f, get_ext, reverse_complement, stoi, strip_extension, throw, VERSION};
 use crate::data_io::{config, exe_path, git_commit, import_reference_pfasta, kmer2index, parse_index, IndexEntry};
-use crate::events::normalise_events;
-use crate::hts::{count_records, ref_span};
+use crate::events::{align_from_moves, normalise_events};
+use crate::hts::{aux_str, mapq, ref_span, seq_len, BamReader, BamWriter, Record};
+use crate::pod5::CompactPod5Index;
 use crate::probability::{eln, ln_prod, ln_sum};
-use crate::reads::{PoreParameters, Read};
-use rust_htslib::bam::{self, Read as _};
+use crate::reads::{PoreParameters, Read, ReadSource};
 use std::collections::HashMap;
 use std::io::Write;
 
 const HELP: &str = "detect: DNAscent executable that detects BrdU and EdU in Oxford Nanopore reads.
 To run DNAscent detect, do:
-   DNAscent detect -b /path/to/alignment.bam -r /path/to/reference.fasta -i /path/to/index.dnascent -o /path/to/output.detect
+   DNAscent detect -b /path/to/alignment.bam -r /path/to/reference.fasta -p /path/to/pod5/ -o /path/to/output.bam --GPU 0 -t $(nproc)
 Required arguments are:
-  -b,--bam                  path to alignment BAM file,
+  -b,--bam                  path to alignment BAM/SAM file (or `-` for stdin),
   -r,--reference            path to genome reference in fasta format,
-  -i,--index                path to DNAscent index,
-  -o,--output               path to output file with extension `detect` (for human-readable format) or `bam` (for modbam format).
+  -p,--pod5                 path to POD5 directory (replaces -i/--index; scans POD5 headers in parallel),
+  -i,--index                (optional if -p given) path to legacy DNAscent index,
+  -o,--output               path to output file with extension `detect` or `bam`.
 Optional arguments are:
   -t,--threads              number of threads (default is 1 thread),
-  --GPU                     use the GPU device indicated for prediction, or several separated by commas, e.g. 0,1 (default is CPU),
+  --GPU                     GPU device ordinal or comma-separated list, e.g. 0,1 (default is CPU),
   -q,--quality              minimum mapping quality (default is 20),
-  -l,--length               minimum read length in bp (default is 1000).
+  -l,--length               minimum read length in bp (default is 1000),
+  --use-moves               use Dorado `mv` move table + O(N) Huber/MAD scaling when present (faster CPU prep),
+  --reorder-by-pod5         group coordinate-sorted BAM reads by POD5 file for sequential I/O,
+  --manifest <path>         write lightweight read-span TSV sidecar for fast seeBreaks/meIODy,
+  --model <path>            custom model directory or `.safetensors` file (v4 CNN or v5 distilled student),
+  --HMM                     use legacy HMM mode.
 DNAscent is under active development by the Boemo Group, Department of Pathology, University of Cambridge (https://www.boemogroup.org/).
 Please submit bug reports to GitHub Issues (https://github.com/MBoemo/DNAscent/issues).";
 
@@ -33,8 +42,13 @@ struct Args {
     reference: String,
     output: String,
     index: String,
+    pod5_dir: String,
+    manifest: String,
+    model_path: String,
     human_readable: bool,
     use_hmm: bool,
+    use_moves: bool,
+    reorder_by_pod5: bool,
     min_q: i32,
     min_l: i32,
     threads: usize,
@@ -59,8 +73,13 @@ fn parse_args(argv: &[String]) -> Args {
         reference: String::new(),
         output: String::new(),
         index: String::new(),
+        pod5_dir: String::new(),
+        manifest: String::new(),
+        model_path: String::new(),
         human_readable: false,
         use_hmm: false,
+        use_moves: false,
+        reorder_by_pod5: false,
         min_q: 20,
         min_l: 1000,
         threads: 1,
@@ -95,6 +114,9 @@ fn parse_args(argv: &[String]) -> Args {
                 }
             }
             "-i" | "--index" => a.index = val(),
+            "-p" | "--pod5" => a.pod5_dir = val(),
+            "--manifest" => a.manifest = val(),
+            "--model" => a.model_path = val(),
             "-o" | "--output" => {
                 let s = val();
                 match get_ext(&s) {
@@ -106,6 +128,16 @@ fn parse_args(argv: &[String]) -> Args {
             }
             "--HMM" => {
                 a.use_hmm = true;
+                i += 1;
+                continue;
+            }
+            "--use-moves" => {
+                a.use_moves = true;
+                i += 1;
+                continue;
+            }
+            "--reorder-by-pod5" => {
+                a.reorder_by_pod5 = true;
                 i += 1;
                 continue;
             }
@@ -123,6 +155,9 @@ fn parse_args(argv: &[String]) -> Args {
         }
         i += 2;
     }
+    if a.index.is_empty() && a.pod5_dir.is_empty() {
+        crate::common::fail("Exiting with error. Provide either -p/--pod5 <dir> or -i/--index <index.dnascent>.");
+    }
     if a.output == a.index || a.output == a.reference || a.output == a.bam {
         throw("OverwriteFailure", "Output filename would overwrite one of the input files.");
     }
@@ -133,13 +168,13 @@ fn parse_args(argv: &[String]) -> Args {
     a
 }
 
-/// `compute` is where the model ran: "GPU" or "CPU".
 fn header(a: &Args, compute: &str) -> String {
+    let idx_label = if !a.index.is_empty() { &a.index } else { &a.pod5_dir };
     format!(
         "#Alignment {}\n#Genome {}\n#Index {}\n#Threads {}\n#Compute {}\n#Mode CNN\n#MappingQuality {}\n#MappingLength {}\n#SystemStartTime {}\n#Software {}\n#Version {}\n#Commit {}\n",
         a.bam,
         a.reference,
-        a.index,
+        idx_label,
         a.threads,
         compute,
         a.min_q as u32,
@@ -151,7 +186,6 @@ fn header(a: &Args, compute: &str) -> String {
     )
 }
 
-/// Forward probability of `obs` under the HMM for `seq` (sequenceProbability).
 pub fn sequence_probability(obs: &[f64], seq: &[u8], window: usize, use_brdu: bool, s: PoreParameters, brdu_start: usize, brdu_end: usize) -> f64 {
     let cfg = config();
     let k = cfg.kmer_len;
@@ -198,6 +232,7 @@ pub fn sequence_probability(obs: &[f64], seq: &[u8], window: usize, use_brdu: bo
         let mp = gauss[0].ln_pdf(x);
         let ins = 0.0;
         let mut first_i_curr = nan;
+
         first_i_curr = ln_sum(first_i_curr, ln_prod(ln_prod(start_prev, q), ins));
         first_i_curr = ln_sum(first_i_curr, ln_prod(ln_prod(first_i_prev, q), ins));
 
@@ -337,7 +372,110 @@ pub fn ll_across_read(r: &mut Read, window: usize) {
     r.hr_detect_out = out;
 }
 
+fn emit_detect_line(out_str: &mut String, coord: u32, edu: f64, brdu: f64, kmer: &[u8; 9], is_rev: bool) {
+    use std::fmt::Write as _;
+    let mut rev = [0u8; 9];
+    let km_bytes: &[u8] = if is_rev {
+        for i in 0..9 {
+            rev[i] = match kmer[8 - i] {
+                b'A' => b'T',
+                b'T' => b'A',
+                b'G' => b'C',
+                b'C' => b'G',
+                b'a' => b't',
+                b't' => b'a',
+                b'g' => b'c',
+                b'c' => b'g',
+                b => b,
+            };
+        }
+        &rev
+    } else {
+        kmer
+    };
+    let km = std::str::from_utf8(km_bytes).unwrap();
+    let _ = writeln!(out_str, "{coord}\t{edu:.6}\t{brdu:.6}\t{km}");
+}
+
+/// Computes compact 6-dim signal summary `(mean, std, q25, q50, q75, log_dx)` for the v5 T-only student.
+fn run_v5_student(r: &mut Read, student: &StudentV5, human_readable: bool, record_ref_calls: bool) {
+    let mut t_core = Vec::new();
+    let mut t_res = Vec::new();
+    let mut t_stats = Vec::new();
+    let mut t_info = Vec::new();
+    let mut prev_coord: Option<u32> = None;
+    let mut vals = [0.0f32; RAWDEPTH];
+    for ap in r.positions() {
+        if ap.kmer[4] != b'T' {
+            continue;
+        }
+        let mut cnt = 0usize;
+        for &v in ap.signal {
+            if v != 0.0 {
+                vals[cnt] = v;
+                cnt += 1;
+            }
+        }
+        let (mean, std, q25, q50, q75) = if cnt == 0 {
+            (0.0, 0.0, 0.0, 0.0, 0.0)
+        } else {
+            let s = &mut vals[..cnt];
+            let m = s.iter().sum::<f32>() / cnt as f32;
+            let var = s.iter().map(|&v| (v - m) * (v - m)).sum::<f32>() / cnt as f32;
+            s.sort_unstable_by(|a, b| a.total_cmp(b));
+            (m, var.sqrt(), s[cnt / 4], s[cnt / 2], s[(3 * cnt) / 4])
+        };
+        let dx = prev_coord.map(|p| ap.coord.abs_diff(p) as f32).unwrap_or(4.0);
+        prev_coord = Some(ap.coord);
+        t_core.push(ap.core_index());
+        t_res.push(ap.residual_index());
+        t_stats.extend_from_slice(&[mean, std, q25, q50, q75, (dx + 1.0).ln()]);
+        t_info.push((ap.coord, ap.ref_idx, ap.query_idx, ap.kmer));
+    }
+    let out = student.predict_t(&t_core, &t_res, &t_stats);
+    if human_readable {
+        use std::fmt::Write as _;
+        r.hr_detect_out.reserve(t_info.len() * 34 + 96);
+        let _ = writeln!(r.hr_detect_out, ">{} {} {} {} {}", r.read_id, r.reference_mapped_to, r.ref_start, r.ref_end, r.strand);
+        if r.is_reverse {
+            for p in (0..t_info.len()).rev() {
+                let (coord, _, _, kmer) = t_info[p];
+                let (edu, brdu) = (out[3 * p + 2] as f64, out[3 * p + 1] as f64);
+                if record_ref_calls {
+                    r.ref_coord_to_calls.insert(coord, (edu, brdu));
+                }
+                emit_detect_line(&mut r.hr_detect_out, coord, edu, brdu, &kmer, true);
+            }
+        } else {
+            for (p, &(coord, _, _, kmer)) in t_info.iter().enumerate() {
+                let (edu, brdu) = (out[3 * p + 2] as f64, out[3 * p + 1] as f64);
+                if record_ref_calls {
+                    r.ref_coord_to_calls.insert(coord, (edu, brdu));
+                }
+                emit_detect_line(&mut r.hr_detect_out, coord, edu, brdu, &kmer, false);
+            }
+        }
+    } else {
+        let mut mod_calls = Vec::with_capacity(t_info.len());
+        for (p, &(coord, ref_idx, query_idx, _)) in t_info.iter().enumerate() {
+            let (edu, brdu) = (out[3 * p + 2] as f64, out[3 * p + 1] as f64);
+            if record_ref_calls {
+                r.ref_coord_to_calls.insert(coord, (edu, brdu));
+            } else if !r.ref_to_del.at(ref_idx as usize) {
+                mod_calls.push((query_idx, edu, brdu));
+            }
+        }
+        if !record_ref_calls {
+            r.write_mod_bam_calls(&mut mod_calls);
+        }
+    }
+}
+
 pub fn run_cnn(r: &mut Read, model: &Net, human_readable: bool, record_ref_calls: bool) {
+    if let Net::V5(student) = model {
+        run_v5_student(r, student, human_readable, record_ref_calls);
+        return;
+    }
     let n = r.ref_coord_to_ap.len();
     if n == 0 {
         crate::common::fail("DNAscent: detect.cpp: runCNN: Assertion `sizeSequence > 0' failed.");
@@ -357,29 +495,6 @@ pub fn run_cnn(r: &mut Read, model: &Net, human_readable: bool, record_ref_calls
         use std::fmt::Write as _;
         r.hr_detect_out.reserve(n * 10 + 96);
         let _ = writeln!(r.hr_detect_out, ">{} {} {} {} {}", r.read_id, r.reference_mapped_to, r.ref_start, r.ref_end, r.strand);
-        let emit = |out_str: &mut String, coord: u32, edu: f64, brdu: f64, kmer: &[u8; 9], is_rev: bool| {
-            let mut rev = [0u8; 9];
-            let km_bytes: &[u8] = if is_rev {
-                for i in 0..9 {
-                    rev[i] = match kmer[8 - i] {
-                        b'A' => b'T',
-                        b'T' => b'A',
-                        b'G' => b'C',
-                        b'C' => b'G',
-                        b'a' => b't',
-                        b't' => b'a',
-                        b'g' => b'c',
-                        b'c' => b'g',
-                        b => b,
-                    };
-                }
-                &rev
-            } else {
-                kmer
-            };
-            let km = std::str::from_utf8(km_bytes).unwrap();
-            let _ = writeln!(out_str, "{coord}\t{edu:.6}\t{brdu:.6}\t{km}");
-        };
         if r.is_reverse {
             for p in (0..info.len()).rev() {
                 let (coord, _, _, kmer) = info[p];
@@ -391,7 +506,7 @@ pub fn run_cnn(r: &mut Read, model: &Net, human_readable: bool, record_ref_calls
                 if record_ref_calls {
                     r.ref_coord_to_calls.insert(coord, (edu, brdu));
                 }
-                emit(&mut r.hr_detect_out, coord, edu, brdu, &kmer, true);
+                emit_detect_line(&mut r.hr_detect_out, coord, edu, brdu, &kmer, true);
             }
         } else {
             for (p, &(coord, _, _, kmer)) in info.iter().enumerate() {
@@ -403,10 +518,11 @@ pub fn run_cnn(r: &mut Read, model: &Net, human_readable: bool, record_ref_calls
                 if record_ref_calls {
                     r.ref_coord_to_calls.insert(coord, (edu, brdu));
                 }
-                emit(&mut r.hr_detect_out, coord, edu, brdu, &kmer, false);
+                emit_detect_line(&mut r.hr_detect_out, coord, edu, brdu, &kmer, false);
             }
         }
     } else {
+        let mut mod_calls = Vec::with_capacity(n / 4 + 16);
         for (p, &(coord, ref_idx, query_idx, kmer)) in info.iter().enumerate() {
             if kmer[4] != b'T' {
                 continue;
@@ -416,11 +532,11 @@ pub fn run_cnn(r: &mut Read, model: &Net, human_readable: bool, record_ref_calls
             if record_ref_calls {
                 r.ref_coord_to_calls.insert(coord, (edu, brdu));
             } else if !r.ref_to_del.at(ref_idx as usize) {
-                r.query_index_to_calls.insert(query_idx, (edu, brdu));
+                mod_calls.push((query_idx, edu, brdu));
             }
         }
         if !record_ref_calls {
-            r.write_mod_bam_tag();
+            r.write_mod_bam_calls(&mut mod_calls);
         }
     }
 }
@@ -428,37 +544,43 @@ pub fn run_cnn(r: &mut Read, model: &Net, human_readable: bool, record_ref_calls
 pub fn load_signal(r: &mut Read) {
     match get_ext(&r.filename) {
         "pod5" => crate::pod5::get_signal(r),
-        "fast5" => crate::fast5::get_signal(r),
+        "fast5" => crate::common::fail(format!(
+            "FAST5 input was removed in DNAscent 5 ({}). Convert legacy files with `pod5 convert fast5`.",
+            r.filename
+        )),
         _ => {}
     }
+}
+
+struct ManifestRow {
+    read_id: String,
+    chrom: String,
+    ref_start: i32,
+    ref_end: i32,
+    strand: &'static str,
 }
 
 enum Outcome {
     Missing(String),
     Failed,
-    DoneText(String),
-    DoneBam(Box<bam::Record>),
+    DoneText(String, ManifestRow),
+    DoneBam(Box<Record>, ManifestRow),
 }
 
-/// Records that pass -q/-l and have a sequence (the C++ buffer filter).
-pub fn passing_records(mut reader: bam::Reader, min_q: i32, min_l: i32) -> impl Iterator<Item = bam::Record> + Send {
+pub fn passing_records(mut reader: BamReader, min_q: i32, min_l: i32) -> impl Iterator<Item = Record> + Send {
     std::iter::from_fn(move || loop {
-        let mut rec = bam::Record::new();
-        match reader.read(&mut rec) {
-            Some(Ok(())) => {
+        let mut rec = Record::default();
+        match reader.read_record(&mut rec) {
+            Ok(true) => {
                 let (s, e) = ref_span(&rec);
-                if rec.mapq() as i32 >= min_q && e - s >= min_l && rec.seq_len() != 0 {
+                if mapq(&rec) as i32 >= min_q && e - s >= min_l && seq_len(&rec) != 0 {
                     return Some(rec);
                 }
             }
-            Some(Err(_)) => crate::common::throw("ParsingError", "Parsing error reading BAM file."),
-            None => return None,
+            Ok(false) => return None,
+            Err(_) => crate::common::throw("ParsingError", "Parsing error reading BAM file."),
         }
     })
-}
-
-pub fn target_names(h: &bam::HeaderView) -> Vec<String> {
-    h.target_names().iter().map(|n| String::from_utf8_lossy(n).into_owned()).collect()
 }
 
 pub fn ref_mismatch_exit(r: &Read) -> ! {
@@ -467,8 +589,8 @@ pub fn ref_mismatch_exit(r: &Read) -> ! {
     std::process::exit(1);
 }
 
-fn process(rec: bam::Record, names: &[String], index: &HashMap<String, IndexEntry>, reference: &HashMap<String, String>, model: Option<&Net>, a: &Args) -> Outcome {
-    let mut r = Read::new(rec, names, index, reference);
+fn process(rec: Record, names: &[String], source: &ReadSource<'_>, reference: &HashMap<String, String>, model: Option<&Net>, a: &Args) -> Outcome {
+    let mut r = Read::new_from_source(rec, names, source, reference);
     if r.ref_mismatch {
         ref_mismatch_exit(&r);
     }
@@ -476,23 +598,35 @@ fn process(rec: bam::Record, names: &[String], index: &HashMap<String, IndexEntr
         return Outcome::Missing(r.read_id);
     }
     load_signal(&mut r);
-    normalise_events(&mut r, false);
-    if r.event_alignment.is_empty() {
+    if r.raw.is_empty() {
         return Outcome::Failed;
     }
     if a.use_hmm {
+        normalise_events(&mut r, false);
+        if r.event_alignment.is_empty() {
+            return Outcome::Failed;
+        }
         ll_across_read(&mut r, 12);
-        Outcome::DoneText(r.hr_detect_out)
+        let mr = ManifestRow { read_id: r.read_id, chrom: r.reference_mapped_to, ref_start: r.ref_start, ref_end: r.ref_end, strand: r.strand };
+        Outcome::DoneText(r.hr_detect_out, mr)
     } else {
-        eventalign(&mut r, config().window_length_align, false);
-        if !r.qc_passed {
+        let used_moves = a.use_moves && align_from_moves(&mut r);
+        if !used_moves {
+            normalise_events(&mut r, false);
+            if r.event_alignment.is_empty() {
+                return Outcome::Failed;
+            }
+            eventalign(&mut r, config().window_length_align, false);
+        }
+        if !r.qc_passed || r.ref_coord_to_ap.len() == 0 {
             return Outcome::Failed;
         }
         run_cnn(&mut r, model.unwrap(), a.human_readable, false);
+        let mr = ManifestRow { read_id: r.read_id, chrom: r.reference_mapped_to, ref_start: r.ref_start, ref_end: r.ref_end, strand: r.strand };
         if a.human_readable {
-            Outcome::DoneText(r.hr_detect_out)
+            Outcome::DoneText(r.hr_detect_out, mr)
         } else {
-            Outcome::DoneBam(Box::new(r.record))
+            Outcome::DoneBam(Box::new(r.record), mr)
         }
     }
 }
@@ -509,71 +643,159 @@ pub fn open_log(output: &str, suffix: &str) -> std::fs::File {
     }
 }
 
+/// Groups BAM records by POD5 file + batch + row in memory batches so POD5 reads are 100% sequential.
+fn reorder_records_by_pod5(
+    records: impl Iterator<Item = Record> + Send + 'static,
+    source_map: HashMap<String, (u32, u32, u32)>,
+) -> impl Iterator<Item = Record> + Send {
+    const WINDOW: usize = 50_000;
+    let mut src = records;
+    let mut buf: Vec<((u32, u32, u32), Record)> = Vec::new();
+    let mut pos = 0usize;
+    std::iter::from_fn(move || {
+        if pos >= buf.len() {
+            buf.clear();
+            pos = 0;
+            for _ in 0..WINDOW {
+                let Some(rec) = src.next() else { break };
+                let id = aux_str(&rec, b"pi").filter(|s| !s.is_empty()).unwrap_or_else(|| String::from_utf8_lossy(crate::hts::qname(&rec)).into_owned());
+                let key = source_map.get(&id).copied().unwrap_or((u32::MAX, u32::MAX, u32::MAX));
+                buf.push((key, rec));
+            }
+            if buf.is_empty() {
+                return None;
+            }
+            buf.sort_unstable_by_key(|(k, _)| *k);
+        }
+        let rec = std::mem::take(&mut buf[pos].1);
+        pos += 1;
+        Some(rec)
+    })
+}
+
 pub fn detect_main(argv: &[String]) -> i32 {
     let a = parse_args(argv);
-    let index = parse_index(&a.index);
-    let model = if a.use_hmm { None } else { Some(Net::load(&format!("{}{}", exe_path(), config().fn_dnn_model), a.gpu.as_deref())) };
+    let legacy_index: Option<HashMap<String, IndexEntry>> = if !a.index.is_empty() { Some(parse_index(&a.index)) } else { None };
+    let compact_index: Option<CompactPod5Index> = if legacy_index.is_none() {
+        print!("Scanning POD5 directory... ");
+        let _ = std::io::stdout().flush();
+        let idx = CompactPod5Index::scan_dir(&a.pod5_dir);
+        println!("ok ({} files, {} reads).", idx.files.len(), idx.map.len());
+        Some(idx)
+    } else {
+        None
+    };
+
+    let model_dir = if !a.model_path.is_empty() {
+        a.model_path.clone()
+    } else {
+        format!("{}{}", exe_path(), config().fn_dnn_model)
+    };
+    let model = if a.use_hmm { None } else { Some(Net::load(&model_dir, a.gpu.as_deref())) };
     let reference = import_reference_pfasta(&a.reference);
 
     print!("Opening bam file... ");
-    let mut reader = bam::Reader::from_path(&a.bam).unwrap_or_else(|_| throw("IOerror", format!("Could not open file: {}", a.bam)));
-    if a.threads > 1 {
-        let _ = reader.set_threads(a.threads.min(4));
-    }
+    let reader = BamReader::open(&a.bam, a.threads.min(4)).unwrap_or_else(|_| throw("IOerror", format!("Could not open file: {}", a.bam)));
     let hdr = reader.header().clone();
+    let names = reader.target_names();
     println!("ok.");
 
     enum Out {
         Text(std::io::BufWriter<std::fs::File>),
-        Bam(bam::Writer),
+        Bam(BamWriter),
     }
     let mut out = if a.human_readable {
         let f = std::fs::File::create(&a.output).unwrap_or_else(|_| throw("IOerror", format!("Could not open file: {}", a.output)));
         let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
-        // the device the model is on, which is the CPU when --GPU was given but the device could not be used
         let compute = if matches!(model, Some(Net::Gpu(_))) { "GPU" } else { "CPU" };
         w.write_all(header(&a, compute).as_bytes()).unwrap();
         Out::Text(w)
     } else {
-        let h = bam::Header::from_template(&hdr);
-        let mut w = bam::Writer::from_path(&a.output, &h, bam::Format::Bam).unwrap_or_else(|_| throw("IOerror", format!("Could not open file: {}", a.output)));
-        if a.threads > 1 {
-            let _ = w.set_threads(a.threads.min(4));
-        }
+        let w = BamWriter::create(&a.output, &hdr, a.threads.min(4)).unwrap_or_else(|_| throw("IOerror", format!("Could not open file: {}", a.output)));
         Out::Bam(w)
+    };
+    let mut manifest = if !a.manifest.is_empty() {
+        let f = std::fs::File::create(&a.manifest).unwrap_or_else(|_| throw("IOerror", format!("Could not open file: {}", a.manifest)));
+        let mut w = std::io::BufWriter::with_capacity(256 * 1024, f);
+        let _ = writeln!(w, "#read_id\tchrom\tref_start\tref_end\tstrand");
+        Some(w)
+    } else {
+        None
     };
     let mut log = open_log(&a.output, ".detect.log");
 
-    let total = count_records(&a.bam, a.min_q, a.min_l);
-    let pb = ProgressBar::new(total, true);
-    let names = target_names(&hdr);
+    let source = match (&legacy_index, &compact_index) {
+        (Some(idx), _) => ReadSource::Index(idx),
+        (None, Some(c)) => ReadSource::Pod5Dir { dir: &a.pod5_dir, compact: c },
+        _ => unreachable!(),
+    };
     let model_ref = model.as_ref();
     let (mut prog, mut failed) = (0u32, 0u32);
-    let work = |rec| process(rec, &names, &index, &reference, model_ref, &a);
-    crate::pipeline::run_ordered(a.threads, passing_records(reader, a.min_q, a.min_l), work, |o| {
+    let base_records = passing_records(reader, a.min_q, a.min_l);
+
+    let mut sink = |o: Outcome| {
         prog += 1;
         match o {
-            Outcome::Missing(id) => writeln!(log, "ReadID {id} missing from index. Skipping.").unwrap(),
+            Outcome::Missing(id) => {
+                let _ = writeln!(log, "ReadID {id} missing from index. Skipping.");
+            }
             Outcome::Failed => failed += 1,
-            Outcome::DoneText(text) => {
+            Outcome::DoneText(text, mr) => {
                 if let Out::Text(w) = &mut out {
                     w.write_all(text.as_bytes()).unwrap();
                 }
+                if let Some(mw) = &mut manifest {
+                    let _ = writeln!(mw, "{}\t{}\t{}\t{}\t{}", mr.read_id, mr.chrom, mr.ref_start, mr.ref_end, mr.strand);
+                }
             }
-            Outcome::DoneBam(rec) => {
+            Outcome::DoneBam(rec, mr) => {
                 if let Out::Bam(w) = &mut out {
                     if w.write(&rec).is_err() {
                         throw("BamWriteError", format!("Write error on filename: {}", a.output));
                     }
                 }
+                if let Some(mw) = &mut manifest {
+                    let _ = writeln!(mw, "{}\t{}\t{}\t{}\t{}", mr.read_id, mr.chrom, mr.ref_start, mr.ref_end, mr.strand);
+                }
             }
         }
-        pb.display(prog, failed);
-    });
-    if let Out::Text(w) = &mut out {
-        w.flush().unwrap();
+        if prog % 200 == 0 {
+            let _ = write!(std::io::stdout(), "\rProcessed {prog} reads (failed: {failed})...");
+            let _ = std::io::stdout().flush();
+        }
+    };
+
+    if a.reorder_by_pod5 {
+        let mut key_map: HashMap<String, (u32, u32, u32)> = HashMap::new();
+        if let Some(idx) = &legacy_index {
+            let mut file_ids: HashMap<&str, u32> = HashMap::new();
+            for (rid, e) in idx {
+                let next_id = file_ids.len() as u32;
+                let fid = *file_ids.entry(e.filepath.as_str()).or_insert(next_id);
+                key_map.insert(rid.clone(), (fid, e.batch_index as u32, e.row_index as u32));
+            }
+        } else if let Some(c) = &compact_index {
+            for (u, &(fi, bi, row)) in &c.map {
+                let mut s = String::with_capacity(36);
+                crate::pod5::format_uuid_into(u, &mut s);
+                key_map.insert(s, (fi, bi, row));
+            }
+        }
+        let reordered = reorder_records_by_pod5(base_records, key_map);
+        let work = |rec| process(rec, &names, &source, &reference, model_ref, &a);
+        crate::pipeline::run_ordered(a.threads, reordered, work, &mut sink);
+    } else {
+        let work = |rec| process(rec, &names, &source, &reference, model_ref, &a);
+        crate::pipeline::run_ordered(a.threads, base_records, work, &mut sink);
     }
-    drop(out);
-    println!();
+
+    if let Some(mut mw) = manifest {
+        mw.flush().unwrap();
+    }
+    match out {
+        Out::Text(mut w) => w.flush().unwrap(),
+        Out::Bam(w) => w.finish().unwrap_or_else(|_| throw("BamWriteError", format!("Write error on filename: {}", a.output))),
+    }
+    println!("\rProcessed {prog} reads (failed: {failed}).");
     0
 }

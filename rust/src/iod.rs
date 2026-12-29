@@ -25,6 +25,8 @@ Required arguments are:\n\
 \x20    --tPulse2              duration (in minutes) of the second analogue pulse,\n\
 \x20 -o,--output               path to output file or directory for IOD.\n\
 Optional arguments are:\n\
+\x20 --manifest <tsv>          lightweight read-span TSV from `detect --manifest` (skips BAM scan),\n\
+\x20 --legacy                  use 4.2.1 discrete Gillespie + energy-distance search instead of exact 1D KJMA likelihood,\n\
 \x20 -t,--threads              number of threads (default is 1 thread).\n\
 DNAscent is under active development by the Boemo Group, Department of Pathology, University of Cambridge (https://www.boemogroup.org/).\n\
 Please submit bug reports to GitHub Issues (https://github.com/MBoemo/DNAscent/issues).";
@@ -166,8 +168,10 @@ struct Args {
     origin: String,
     termination: String,
     detect: String,
+    manifest: String,
     output: String,
     human_readable: bool,
+    legacy: bool,
     threads: i64,
     edu_pulse: f64,
     brdu_pulse: f64,
@@ -188,13 +192,15 @@ fn parse_args(argv: &[String]) -> Args {
         origin: String::new(),
         termination: String::new(),
         detect: String::new(),
+        manifest: String::new(),
         output: String::new(),
         human_readable: false,
+        legacy: false,
         threads: 1,
         edu_pulse: 0.0,
         brdu_pulse: 0.0,
     };
-    let (mut sl, mut sr, mut so, mut st, mut sout, mut sd, mut p1, mut p2) = (false, false, false, false, false, false, false, false);
+    let (mut sl, mut sr, mut so, mut st, mut sout, mut sd, mut sm, mut p1, mut p2) = (false, false, false, false, false, false, false, false, false);
     let mut i = 1;
     while i < argv.len() {
         let flag = argv[i].as_str();
@@ -207,10 +213,11 @@ fn parse_args(argv: &[String]) -> Args {
         let bed = |s: &String| {
             let ext = get_ext(s);
             if ext != "bed" {
-                throw("InvalidExtension", format!("Output extension should be detect or bam. Received: {ext}"));
+                throw("InvalidExtension", format!("Output extension should be bed. Received: {ext}"));
             }
             s.clone()
         };
+        let mut step = 2;
         match flag {
             "-l" | "--left" => {
                 a.l_fork = bed(next());
@@ -250,6 +257,14 @@ fn parse_args(argv: &[String]) -> Args {
                 sd = true;
                 a.detect = s.clone();
             }
+            "--manifest" => {
+                a.manifest = next().clone();
+                sm = true;
+            }
+            "--legacy" => {
+                a.legacy = true;
+                step = 1;
+            }
             "-o" | "--output" => {
                 a.output = next().clone();
                 sout = true;
@@ -257,9 +272,9 @@ fn parse_args(argv: &[String]) -> Args {
             "-t" | "--threads" => a.threads = stoi(next()),
             _ => throw("InvalidOption", format!("Invalid option passed: {flag}")),
         }
-        i += 2;
+        i += step;
     }
-    if !sout || !p1 || !p2 || !so || !st || !sd || (!sl && !sr) {
+    if !sout || !p1 || !p2 || !so || !st || (!sd && !sm) || (!sl && !sr) {
         println!("Exiting with error.  Insufficient arguments passed to DNAscent IOD.");
         std::process::exit(1);
     }
@@ -336,45 +351,107 @@ fn progress(prog: u32) {
     }
 }
 
-fn detect_read_lengths(path: &str) -> Vec<i32> {
-    use std::io::{BufRead, BufReader};
-    let mut out = Vec::new();
-    let mut prog = 0;
-    // an unreadable file reads as empty, like an unopened ifstream
-    if let Ok(f) = std::fs::File::open(path) {
-        let mut reader = BufReader::with_capacity(256 * 1024, f);
-        let mut buf = Vec::with_capacity(256);
-        loop {
-            buf.clear();
-            match reader.read_until(b'\n', &mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-            if buf.first() != Some(&b'>') {
+/// Active-read summary for exact all-read 1D KJMA likelihood:
+/// - `singles`: `(behind_kb, ahead_kb, eff_len_kb)` for 1-fork reads
+/// - `multi_lens`: `eff_len_kb` for reads with >= 2 forks
+fn active_read_observations(left: &str, right: &str) -> (Vec<(f64, f64, f64)>, Vec<f64>) {
+    let mut reads: BTreeMap<String, Vec<(i32, i32, i32, i32, i32)>> = BTreeMap::new();
+    for (path, dir) in [(left, -1), (right, 1)] {
+        if path.is_empty() {
+            continue;
+        }
+        for c in data_lines(path) {
+            let p5 = stoi(&c[1]) as i32;
+            let p3 = stoi(&c[2]) as i32;
+            let r5 = stoi(&c[4]) as i32;
+            let r3 = stoi(&c[5]) as i32;
+            if (p3 - r3).abs() < 2000 || (p5 - r5).abs() < 2000 {
                 continue;
             }
-            let line = String::from_utf8_lossy(&buf);
-            let line = line.trim_end_matches(['\r', '\n']);
-            let c = split(line, ' ');
-            if c.len() != 5 {
-                fail("Assertion `columns.size() == 5' failed.");
-            }
-            out.push((stoi(&c[3]) as i32 - stoi(&c[2]) as i32) / 1000);
-            prog += 1;
-            progress(prog);
+            reads.entry(c[3].clone()).or_default().push((p5, p3, dir, r5, r3));
         }
+    }
+    let (mut singles, mut multis) = (Vec::new(), Vec::new());
+    for forks in reads.values() {
+        if forks.len() == 1 {
+            let (p5, p3, dir, r5, r3) = forks[0];
+            let (b, a) = if dir == 1 {
+                ((p5 - r5) as f64 / 1000.0, (r3 - p3) as f64 / 1000.0)
+            } else {
+                ((r3 - p3) as f64 / 1000.0, (p5 - r5) as f64 / 1000.0)
+            };
+            let eff = (b + a).max(0.1);
+            singles.push((b.max(0.0), a.max(0.0), eff));
+        } else if forks.len() >= 2 {
+            let (_, _, _, r5, r3) = forks[0];
+            let eff = (((r3 - r5) as f64 / 1000.0) - 4.0).max(0.5);
+            multis.push(eff);
+        }
+    }
+    (singles, multis)
+}
+
+fn manifest_read_lengths(path: &str) -> Vec<i32> {
+    use std::io::{BufRead, BufReader};
+    let f = std::fs::File::open(path).unwrap_or_else(|e| fail(format!("meIODy: could not open manifest {path}: {e}")));
+    let mut reader = BufReader::with_capacity(256 * 1024, f);
+    let mut line = String::new();
+    let mut out = Vec::new();
+    let mut prog = 0;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        let mut cols = line.split_ascii_whitespace();
+        let (_id, _chr, Some(s), Some(e)) = (cols.next(), cols.next(), cols.next(), cols.next()) else { continue };
+        out.push((stoi(e) as i32 - stoi(s) as i32) / 1000);
+        prog += 1;
+        progress(prog);
     }
     println!(" Done.");
     out
 }
 
-fn bam_read_lengths(path: &str) -> Vec<i32> {
-    use rust_htslib::bam::{self, Read};
-    let mut reader = bam::Reader::from_path(path).unwrap_or_else(|_| throw("IOerror", format!("Could not open file: {path}")));
-    let mut rec = bam::Record::new();
+fn detect_read_lengths(path: &str) -> Vec<i32> {
+    use std::io::{BufRead, BufReader};
+    let f = std::fs::File::open(path).unwrap_or_else(|e| fail(format!("meIODy: could not open detect file {path}: {e}")));
     let mut out = Vec::new();
     let mut prog = 0;
-    while let Some(Ok(())) = reader.read(&mut rec) {
+    let mut reader = BufReader::with_capacity(256 * 1024, f);
+    let mut buf = Vec::with_capacity(256);
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if buf.first() != Some(&b'>') {
+            continue;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        let line = line.trim_end_matches(['\r', '\n']);
+        let c = split(line, ' ');
+        if c.len() != 5 {
+            fail("Assertion `columns.size() == 5' failed.");
+        }
+        out.push((stoi(&c[3]) as i32 - stoi(&c[2]) as i32) / 1000);
+        prog += 1;
+        progress(prog);
+    }
+    println!(" Done.");
+    out
+}
+
+fn bam_read_lengths(path: &str, threads: usize) -> Vec<i32> {
+    let mut reader = crate::hts::BamReader::open(path, threads.clamp(1, 4)).unwrap_or_else(|_| throw("IOerror", format!("Could not open file: {path}")));
+    let mut rec = crate::hts::Record::default();
+    let mut out = Vec::new();
+    let mut prog = 0;
+    while let Ok(true) = reader.read_record(&mut rec) {
         let (s, e) = crate::hts::ref_span(&rec);
         out.push((e - s) / 1000);
         prog += 1;
@@ -382,6 +459,345 @@ fn bam_read_lengths(path: &str) -> Vec<i32> {
     }
     println!(" Done.");
     out
+}
+
+/// 16-point positive half of 32-point Gauss-Legendre nodes/weights on [-1, 1] (mirrored for 32 pts).
+const GL16_X: [f64; 16] = [
+    0.048307665687738316, 0.14447196158279649, 0.23928736225213707, 0.33186860228212765,
+    0.42135127613063535, 0.5068999089322294, 0.5877157572407623, 0.6630442669302152,
+    0.7321821187402897, 0.7944837959679424, 0.84936761373257, 0.8963211557660521,
+    0.9349060759377397, 0.9647622555875064, 0.9856115115452683, 0.9972638618494816,
+];
+const GL16_W: [f64; 16] = [
+    0.0965400885147278, 0.09563872007927486, 0.09384439908080457, 0.09117387869576388,
+    0.08765209300440381, 0.08331192422694676, 0.0781938957870703, 0.0723457941088485,
+    0.06582222277636185, 0.05868409347853555, 0.05099805926237618, 0.04283589802222668,
+    0.03427386291302143, 0.02539206530926206, 0.01627439473090567, 0.007018610009470097,
+];
+
+/// Exact 1D KJMA mean IOD (kb) for firing rate `fr` (kb^-1 min^-1) and fork speed `v` (kb/min).
+/// `n_origins = sqrt(pi * I / (4 * v))`, so `IOD_mean = 2 / sqrt(pi) * sqrt(v / I)`.
+fn kjma_mean_iod(fr: f64, v: f64) -> f64 {
+    2.0 / std::f64::consts::PI.sqrt() * (v / fr).sqrt()
+}
+
+/// Compressed histogram `(effective_span_kb, count)` of qualifying read lengths for O(1) Z(I) integration.
+fn eff_len_histogram(read_lengths: &[i32], track_w_kb: f64) -> Vec<(f64, f64)> {
+    let mut counts: BTreeMap<i32, usize> = BTreeMap::new();
+    for &len in read_lengths {
+        if len as f64 > track_w_kb + 4.0 {
+            *counts.entry(len).or_insert(0) += 1;
+        }
+    }
+    counts.into_iter().map(|(l, c)| (l as f64 - track_w_kb - 4.0, c as f64)).collect()
+}
+
+/// Exact 1D KJMA conditional log-likelihood over single-fork `(behind, ahead)` reads and
+/// multi-fork reads, accounting for finite pulse duration `dt` (forks must survive `[t0, t0+dt]`)
+/// and normalized against the dataset's empirical read-length distribution `len_hist`.
+/// Completely invariant to the unknown G1/G2 (non-S-phase) read fraction.
+fn kjma_log_likelihood(
+    fr: f64,
+    v: f64,
+    dt: f64,
+    singles: &[(f64, f64)],
+    multis: &[f64],
+    len_hist: &[(f64, f64)],
+    include_multi_counts: bool,
+) -> f64 {
+    if fr <= 0.0 || v <= 0.0 || len_hist.is_empty() {
+        return f64::NEG_INFINITY;
+    }
+    // Integrate pulse start t0 over [0, T_S] where S(T_S + dt) = 1e-4.
+    let t_end = (9.210340371976184 / (fr * v)).sqrt();
+    let t_max = (t_end - dt).max(0.1 * t_end);
+    let half = 0.5 * t_max;
+    let mut nodes = [(0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64); 32]; // (w, s_t, alpha_det, beta_det, two_rho_det)
+    for k in 0..16 {
+        for (slot, x) in [(k, -GL16_X[15 - k]), (16 + k, GL16_X[k])] {
+            let w = half * GL16_W[if slot < 16 { 15 - k } else { k }] / t_max;
+            let t0 = half * (x + 1.0);
+            let t1 = t0 + dt;
+            let u0 = fr * v * t0 * t0;
+            let u1 = fr * v * t1 * t1;
+            let s0 = (-u0).exp();
+            let p_surv = (-(u1 - u0)).exp();
+            let alpha0 = fr * t0;
+            let beta0 = alpha0 / u0.exp_m1().max(1e-12);
+            let alpha_det = alpha0 * p_surv;
+            let beta_det = beta0 * p_surv;
+            let two_rho_det = 2.0 * alpha0 * (-u1).exp();
+            nodes[slot] = (w, s0, alpha_det, beta_det, two_rho_det);
+        }
+    }
+    // Global dataset-wide probability of observing a 1-fork read (and 2+-fork read) from len_hist.
+    let mut z_single = 0.0;
+    let mut z_multi = 0.0;
+    let mut total_reads = 0.0;
+    for &(eff, cnt) in len_hist {
+        total_reads += cnt;
+        let (mut p1_avg, mut p2p_avg) = (0.0, 0.0);
+        for &(w, s0, alpha, beta, two_rho) in &nodes {
+            let e_a = (-alpha * eff).exp();
+            let e_b = (-beta * eff).exp();
+            let p1 = if (alpha - beta).abs() < 1e-8 {
+                two_rho * eff * e_a
+            } else {
+                two_rho * (e_b - e_a) / (alpha - beta)
+            };
+            p1_avg += w * p1.max(0.0);
+            if include_multi_counts {
+                let p0 = s0 * e_a + (1.0 - s0) * e_b;
+                p2p_avg += w * (1.0 - p0 - p1).max(0.0);
+            }
+        }
+        z_single += cnt * p1_avg;
+        z_multi += cnt * p2p_avg;
+    }
+    z_single = (z_single / total_reads).max(1e-30);
+    z_multi = (z_multi / total_reads).max(1e-30);
+
+    let mut ll = 0.0;
+    for &(b, a) in singles {
+        let be = (b - 2.0).max(0.0);
+        let ae = (a - 2.0).max(0.0);
+        let mut num = 0.0;
+        for &(w, _s0, alpha, beta, two_rho) in &nodes {
+            num += w * two_rho * (-beta * be - alpha * ae).exp();
+        }
+        ll += (num / z_single).max(1e-300).ln();
+    }
+    if include_multi_counts && !multis.is_empty() {
+        // Exact active-class split likelihood: N_single vs N_multi + length density of multi-fork reads.
+        let z_act = (z_single + z_multi).max(1e-30);
+        ll += singles.len() as f64 * (z_single / z_act).ln();
+        for &eff in multis {
+            let mut p2p_avg = 0.0;
+            for &(w, s0, alpha, beta, two_rho) in &nodes {
+                let e_a = (-alpha * eff).exp();
+                let e_b = (-beta * eff).exp();
+                let p0 = s0 * e_a + (1.0 - s0) * e_b;
+                let p1 = if (alpha - beta).abs() < 1e-8 {
+                    two_rho * eff * e_a
+                } else {
+                    two_rho * (e_b - e_a) / (alpha - beta)
+                };
+                p2p_avg += w * (1.0 - p0 - p1).max(0.0);
+            }
+            ll += (p2p_avg / z_act).max(1e-300).ln();
+        }
+    }
+    ll
+}
+
+/// Exact continuous-space 1D light-cone simulator (zero grid discretization, O(K log K)):
+/// returns `(fired_origins_sorted, completion_time)` on `[0, chr_len_kb]`.
+fn light_cone_sim(chr_len: f64, v: f64, fr: f64, g: &mut Mt19937) -> (Vec<(f64, f64)>, f64) {
+    // Draw Poisson(fr * chr_len * t_max) candidate origins in (x, t) space; t_max covers S(t) < 1e-8.
+    let t_max = (18.42 / (fr * v)).sqrt();
+    let lambda = fr * chr_len * t_max;
+    // Knuth / Gaussian Poisson draw
+    let k: usize = if lambda < 30.0 {
+        let l = (-lambda).exp();
+        let (mut p, mut n) = (1.0, 0usize);
+        loop {
+            p *= g.uniform_real(0.0, 1.0);
+            if p <= l {
+                break n;
+            }
+            n += 1;
+        }
+    } else {
+        let mut saved = None;
+        rng::normal(g, &mut saved, lambda, lambda.sqrt()).round().max(1.0) as usize
+    };
+    let mut cands: Vec<(f64, f64)> = (0..k)
+        .map(|_| (g.uniform_real(0.0, chr_len), g.uniform_real(0.0, t_max)))
+        .collect();
+    cands.sort_unstable_by(|a, b| a.1.total_cmp(&b.1)); // ascending firing time
+
+    // Maintain fired origins sorted by x; an origin fires iff not covered by its immediate left/right fired neighbors.
+    let mut fired: Vec<(f64, f64)> = Vec::new();
+    for (x, t) in cands {
+        let pos = fired.partition_point(|&(fx, _)| fx < x);
+        let covered_left = pos > 0 && {
+            let (lx, lt) = fired[pos - 1];
+            lt + (x - lx) / v <= t
+        };
+        let covered_right = pos < fired.len() && {
+            let (rx, rt) = fired[pos];
+            rt + (rx - x) / v <= t
+        };
+        if !covered_left && !covered_right {
+            fired.insert(pos, (x, t));
+        }
+    }
+    if fired.is_empty() {
+        return (fired, t_max);
+    }
+    let mut comp = (fired[0].1 + fired[0].0 / v).max(fired.last().unwrap().1 + (chr_len - fired.last().unwrap().0) / v);
+    for w in fired.windows(2) {
+        let t_term = 0.5 * (w[0].1 + w[1].1 + (w[1].0 - w[0].0) / v);
+        if t_term > comp {
+            comp = t_term;
+        }
+    }
+    (fired, comp)
+}
+
+/// Sample single-fork `(behind, ahead)` distances from continuous light-cone trajectories for diagnostics.
+fn sample_light_cone_distances(
+    fr: f64,
+    v: f64,
+    read_lengths: &[i32],
+    edu: f64,
+    brdu: f64,
+    n_chroms: usize,
+) -> (Vec<f64>, Vec<f64>, f64) {
+    let mut g = Mt19937::new(42);
+    let dt = edu + brdu;
+    let w = v * dt;
+    let mut behind = Vec::new();
+    let mut ahead = Vec::new();
+    let mut iods = Vec::new();
+    for _ in 0..n_chroms {
+        let (fired, comp) = light_cone_sim(CHR_LEN as f64, v, fr, &mut g);
+        for pair in fired.windows(2) {
+            iods.push(pair[1].0 - pair[0].0);
+        }
+        if fired.is_empty() || comp <= dt || read_lengths.is_empty() {
+            continue;
+        }
+        // Precompute termination positions/times between adjacent origins.
+        let m = fired.len();
+        let mut r_term = vec![(CHR_LEN as f64, comp); m];
+        let mut l_term = vec![(0.0f64, comp); m];
+        for j in 0..m - 1 {
+            let (x0, t0) = fired[j];
+            let (x1, t1) = fired[j + 1];
+            let xt = 0.5 * (x0 + x1 + v * (t1 - t0));
+            let tt = 0.5 * (t0 + t1 + (x1 - x0) / v);
+            r_term[j] = (xt, tt);
+            l_term[j + 1] = (xt, tt);
+        }
+        for _ in 0..40 {
+            let t0 = g.uniform_real(0.0, comp - dt);
+            let t1 = t0 + dt;
+            let rlen = read_lengths[g.uniform_int(read_lengths.len() as u64 - 1) as usize] as f64;
+            if rlen <= w + 4.0 {
+                continue;
+            }
+            let mid = CHR_LEN as f64 * 0.5;
+            let (rs, re) = (mid - rlen * 0.5, mid + rlen * 0.5);
+            let mut single: Option<(f64, f64)> = None;
+            let mut count = 0usize;
+            for j in 0..m {
+                let (xj, tj) = fired[j];
+                // Rightward fork active across full pulse [t0, t1]
+                if tj <= t0 && t1 <= r_term[j].1 {
+                    let s = xj + v * (t0 - tj);
+                    let e = s + w;
+                    if s >= rs + 2.0 && e <= re - 2.0 {
+                        count += 1;
+                        single = Some((s - rs, re - e));
+                    }
+                }
+                // Leftward fork active across full pulse [t0, t1]
+                if tj <= t0 && t1 <= l_term[j].1 {
+                    let s = xj - v * (t0 - tj);
+                    let e = s - w;
+                    if e >= rs + 2.0 && s <= re - 2.0 {
+                        count += 1;
+                        single = Some((re - s, e - rs));
+                    }
+                }
+                if count > 1 {
+                    break;
+                }
+            }
+            if count == 1 {
+                if let Some((b, a)) = single {
+                    behind.push(b);
+                    ahead.push(a);
+                }
+            }
+        }
+    }
+    sort_f64(&mut iods);
+    let med = if iods.is_empty() { kjma_mean_iod(fr, v) } else { iods[iods.len() / 2] };
+    (behind, ahead, med)
+}
+
+/// Exact analytical 1D KJMA MLE via golden-section search in log10(fr) + profile-likelihood 95% CI.
+fn fit_kjma_exact(
+    v: f64,
+    dt: f64,
+    singles: &[(f64, f64)],
+    multis: &[f64],
+    len_hist: &[(f64, f64)],
+    include_multi_counts: bool,
+) -> (f64, f64, f64, f64, Vec<(f64, f64, f64)>) {
+    let (lo_g, hi_g) = (-6.0f64, -2.0f64);
+    let n_grid = 41usize;
+    let mut grid = Vec::with_capacity(n_grid);
+    let mut best_idx = 0usize;
+    let mut best_ll = f64::NEG_INFINITY;
+    for i in 0..n_grid {
+        let lg = lo_g + (hi_g - lo_g) * i as f64 / (n_grid - 1) as f64;
+        let fr = 10f64.powf(lg);
+        let ll = kjma_log_likelihood(fr, v, dt, singles, multis, len_hist, include_multi_counts);
+        grid.push((fr, kjma_mean_iod(fr, v), -ll));
+        if ll > best_ll {
+            best_ll = ll;
+            best_idx = i;
+        }
+    }
+    // Golden-section refinement around best grid bracket
+    let mut a = lo_g + (hi_g - lo_g) * best_idx.saturating_sub(1) as f64 / (n_grid - 1) as f64;
+    let mut b = lo_g + (hi_g - lo_g) * (best_idx + 1).min(n_grid - 1) as f64 / (n_grid - 1) as f64;
+    let phi = 0.6180339887498949;
+    let mut c = b - phi * (b - a);
+    let mut d = a + phi * (b - a);
+    let mut fc = kjma_log_likelihood(10f64.powf(c), v, dt, singles, multis, len_hist, include_multi_counts);
+    let mut fd = kjma_log_likelihood(10f64.powf(d), v, dt, singles, multis, len_hist, include_multi_counts);
+    for _ in 0..45 {
+        if fc > fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - phi * (b - a);
+            fc = kjma_log_likelihood(10f64.powf(c), v, dt, singles, multis, len_hist, include_multi_counts);
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + phi * (b - a);
+            fd = kjma_log_likelihood(10f64.powf(d), v, dt, singles, multis, len_hist, include_multi_counts);
+        }
+    }
+    let best_lg = 0.5 * (a + b);
+    let best_fr = 10f64.powf(best_lg);
+    let max_ll = kjma_log_likelihood(best_fr, v, dt, singles, multis, len_hist, include_multi_counts);
+    // Profile-likelihood 95% CI: ll(fr) = max_ll - 1.92072941 (chi2_{1, 0.95} / 2)
+    let target = max_ll - 1.92072941;
+    let bisect = |mut x_in: f64, mut x_out: f64| -> f64 {
+        for _ in 0..40 {
+            let m = 0.5 * (x_in + x_out);
+            if kjma_log_likelihood(10f64.powf(m), v, dt, singles, multis, len_hist, include_multi_counts) >= target {
+                x_in = m;
+            } else {
+                x_out = m;
+            }
+        }
+        10f64.powf(0.5 * (x_in + x_out))
+    };
+    let fr_lo = bisect(best_lg, lo_g);
+    let fr_hi = bisect(best_lg, hi_g);
+    // Higher fr -> lower IOD
+    let iod_mle = kjma_mean_iod(best_fr, v);
+    let iod_ci_lo = kjma_mean_iod(fr_hi, v);
+    let iod_ci_hi = kjma_mean_iod(fr_lo, v);
+    (best_fr, iod_mle, iod_ci_lo, iod_ci_hi, grid)
 }
 
 /// sortedSelfTerm: E|X-X'| for sorted a.
@@ -841,17 +1257,78 @@ pub fn main(argv: &[String]) -> i32 {
     }
     let mut fork_lengths = parse_fork_bed(&a.l_fork, &ignore);
     fork_lengths.extend(parse_fork_bed(&a.r_fork, &ignore));
+    if fork_lengths.is_empty() {
+        fail("meIODy: no qualifying isolated forks (outside origin/termination reads and >= 3 kb from read ends) to estimate fork speed.");
+    }
     let speed = vector_mean(&fork_lengths) / (a.edu_pulse + a.brdu_pulse);
+    if !speed.is_finite() || speed <= 0.0 {
+        fail("meIODy: estimated fork speed must be positive and finite.");
+    }
     println!("Mean fork speed = {} kb/min", cfmt(c"%.3f", speed));
 
     let (data_behind, data_ahead) = single_fork_distances(&a.l_fork, &a.r_fork);
     println!("Single-fork reads: {} distances", data_behind.len());
+
+    let read_lengths = if !a.manifest.is_empty() {
+        manifest_read_lengths(&a.manifest)
+    } else if a.human_readable {
+        detect_read_lengths(&a.detect)
+    } else {
+        bam_read_lengths(&a.detect, a.threads.max(1) as usize)
+    };
+
+    if !a.legacy {
+        let (singles_3, multis) = active_read_observations(&a.l_fork, &a.r_fork);
+        let singles: Vec<(f64, f64)> = singles_3.iter().map(|&(b, a, _)| (b, a)).collect();
+        if singles.len() + multis.len() < 2 {
+            fail("meIODy: need at least 2 qualifying active-fork reads to estimate IOD.");
+        }
+        let dt = a.edu_pulse + a.brdu_pulse;
+        let len_hist = eff_len_histogram(&read_lengths, speed * dt);
+        if len_hist.is_empty() {
+            fail("meIODy: no reads long enough for the pulse track length + 4 kb margin.");
+        }
+        let (best_fr, mean_iod, ci_low, ci_high, points) = fit_kjma_exact(speed, dt, &singles, &multis, &len_hist, !multis.is_empty());
+        let (sim_behind, sim_ahead, med_iod) = sample_light_cone_distances(best_fr, speed, &read_lengths, a.edu_pulse, a.brdu_pulse, 200);
+        eprint!("Exact 1D KJMA likelihood fit complete ({} single-fork, {} multi-fork reads).\n\nSummary:\n--------- \n", singles.len(), multis.len());
+        eprintln!("Optimal fr = {}", cfmt(c"%.3e", best_fr));
+        eprintln!("Mean IOD (exact KJMA) = {} kb", cfmt(c"%.1f", mean_iod));
+        eprintln!("Median IOD (light-cone) = {} kb", cfmt(c"%.1f", med_iod));
+        eprintln!("95% profile-likelihood CI (mean IOD): [{} kb , {} kb]", cfmt(c"%.1f", ci_low), cfmt(c"%.1f", ci_high));
+
+        let start_time = local_time("%d/%m/%Y %H:%M:%S");
+        let f = std::fs::File::create(&a.output)
+            .unwrap_or_else(|e| fail(format!("meIODy: could not create output {}: {e}", a.output)));
+        let src = if !a.manifest.is_empty() { &a.manifest } else { &a.detect };
+        let mut o = std::io::BufWriter::with_capacity(1 << 20, f);
+        let mut s = format!("#DetectFile {src}\n#ForkFiles {} {}\n#OriginFile {}\n#TerminationFile {}\n#Mode ExactKJMA\n", a.l_fork, a.r_fork, a.origin, a.termination);
+        s += &format!("#SystemStartTime {start_time}\n#Software {}\n#Version {VERSION}\n#Commit {}\n", crate::data_io::exe_path(), crate::data_io::git_commit());
+        s += &format!("#MeanForkSpeed {}\n#OptimalFiringRate {}\n", cfmt(c"%.3f", speed), cfmt(c"%.6e", best_fr));
+        s += &format!("#MeanIOD {}\n#MedianIOD {}\n", cfmt(c"%.1f", mean_iod), cfmt(c"%.1f", med_iod));
+        s += &format!("#95ConfidenceInterval {} {}\n", cfmt(c"%.1f", ci_low), cfmt(c"%.1f", ci_high));
+        if let Err(e) = o.write_all(s.as_bytes()) {
+            fail(format!("meIODy: write failed: {e}"));
+        }
+        for (name, vals) in [("DataBehindDistances", &data_behind), ("SimBehindDistances", &sim_behind), ("DataAheadDistances", &data_ahead), ("SimAheadDistances", &sim_ahead)] {
+            let _ = writeln!(o, ">{name}:");
+            for v in vals.iter() {
+                let _ = writeln!(o, "{}", cfmt(c"%.1f", *v));
+            }
+        }
+        let _ = writeln!(o, ">Landscape:");
+        for (fr, iod, nll) in &points {
+            let _ = writeln!(o, "{}\t{}\t{}", cfmt(c"%.6e", *fr), cfmt(c"%.1f", *iod), cfmt(c"%.4f", *nll));
+        }
+        if let Err(e) = o.flush() {
+            fail(format!("meIODy: flush failed: {e}"));
+        }
+        return 0;
+    }
+
     let data_max: Vec<f64> = data_behind.iter().zip(&data_ahead).map(|(&b, &a)| if b < a { a } else { b }).collect();
     let mut sorted = data_max.clone();
     sort_f64(&mut sorted);
     let data = Data { self_term: sorted_self_term(&sorted), total: sorted.iter().fold(0.0, |s, x| s + x), mean: vector_mean(&data_max), sorted };
-
-    let read_lengths = if a.human_readable { detect_read_lengths(&a.detect) } else { bam_read_lengths(&a.detect) };
 
     let ctx = Ctx { speed, read_lengths: &read_lengths, edu: a.edu_pulse, brdu: a.brdu_pulse, data: &data };
     let mut land = Landscape::default();
@@ -863,14 +1340,18 @@ pub fn main(argv: &[String]) -> i32 {
     let n_coarse = 20;
     let mut coarse_best_w = f64::MAX;
     let mut best_log = log_min;
+    let mut best_cached: (f64, f64, Vec<f64>, Vec<f64>) = (f64::MAX, 0.0, Vec::new(), Vec::new());
     for i in 0..n_coarse {
         let log_fr = log_min + i as f64 * (log_max - log_min) / (n_coarse - 1) as f64;
         let fr = 10f64.powf(log_fr);
-        let w = pool.install(|| objective(fr, &ctx, &mut land, &mut points)).0;
+        let (w, sb, sa) = pool.install(|| objective(fr, &ctx, &mut land, &mut points));
         eprintln!("[Coarse {:>2}/{n_coarse}] fr = {}  D = {}", i + 1, cfmt(c"%9.3e", fr), cfmt(c"%5.5f", w));
         if w < coarse_best_w {
             coarse_best_w = w;
             best_log = log_fr;
+        }
+        if w < best_cached.0 {
+            best_cached = (w, fr, sb, sa);
         }
     }
 
@@ -884,8 +1365,11 @@ pub fn main(argv: &[String]) -> i32 {
             continue;
         }
         let fr = 10f64.powf(log_fr);
-        let w = pool.install(|| objective(fr, &ctx, &mut land, &mut points)).0;
+        let (w, sb, sa) = pool.install(|| objective(fr, &ctx, &mut land, &mut points));
         eprintln!("[Fine  {:>2}/{n_fine}] fr = {}  D = {}", i + 1, cfmt(c"%9.3e", fr), cfmt(c"%5.5f", w));
+        if w < best_cached.0 {
+            best_cached = (w, fr, sb, sa);
+        }
     }
 
     let (mut best_fr, mut best_w, mut best_iod) = (0.0, f64::MAX, 0.0);
@@ -899,7 +1383,12 @@ pub fn main(argv: &[String]) -> i32 {
     }
     eprintln!("Optimal: fr = {}  IOD = {}  D = {}", cfmt(c"%.3e", best_fr), cfmt(c"%.0f", best_iod), cfmt(c"%.5f", best_w));
 
-    let (_, sim_behind, sim_ahead) = pool.install(|| objective(best_fr, &ctx, &mut land, &mut points));
+    let (sim_behind, sim_ahead) = if (best_cached.1 - best_fr).abs() <= 1e-18 {
+        (best_cached.2, best_cached.3)
+    } else {
+        let (_, sb, sa) = pool.install(|| objective(best_fr, &ctx, &mut land, &mut points));
+        (sb, sa)
+    };
 
     // log10(IOD) ~ log10(fr) least squares over the landscape
     let (mut slope, mut intercept) = (-1.0, 0.0);
@@ -948,30 +1437,32 @@ pub fn main(argv: &[String]) -> i32 {
     let log_frs: Vec<f64> = land.0.iter().map(|(fr, _)| fr.log10()).collect();
     let mut boot_gen = Mt19937::new(42);
     let mut boot_iods = Vec::with_capacity(n_boot);
-    // resamples come from one generator in order; scoring them against the landscape runs in parallel
+    // resamples come from one generator in order; sorting and scoring run in parallel
     for c0 in (0..n_boot).step_by(256) {
-        let samples: Vec<Vec<f64>> = (c0..(c0 + 256).min(n_boot))
+        let mut samples: Vec<Vec<f64>> = (c0..(c0 + 256).min(n_boot))
             .map(|_| {
                 let mut saved = None;
-                let mut s: Vec<f64> = (0..nd)
+                (0..nd)
                     .map(|_| {
                         let idx = boot_gen.uniform_int(nd as u64 - 1) as usize;
                         let m = data_max[idx] + rng::normal(&mut boot_gen, &mut saved, 0.0, bw);
                         let m = mean + (m - mean) * shrink;
-                        if 0.0 < m {
-                            m
-                        } else {
-                            0.0
-                        }
+                        if 0.0 < m { m } else { 0.0 }
                     })
-                    .collect();
-                sort_f64(&mut s);
-                s
+                    .collect()
             })
             .collect();
         let land = &land;
         let log_frs = &log_frs;
-        boot_iods.extend(pool.install(|| samples.par_iter().map(|s| boot_iod(s, land, log_frs, data.mean, slope, intercept)).collect::<Vec<f64>>()));
+        boot_iods.extend(pool.install(|| {
+            samples
+                .par_iter_mut()
+                .map(|s| {
+                    sort_f64(s);
+                    boot_iod(s, land, log_frs, data.mean, slope, intercept)
+                })
+                .collect::<Vec<f64>>()
+        }));
     }
     sort_f64(&mut boot_iods);
     let ci_low = boot_iods[(0.025 * n_boot as f64).floor() as usize];
@@ -984,10 +1475,11 @@ pub fn main(argv: &[String]) -> i32 {
     eprintln!("95% confidence interval: [{} kb , {} kb]", cfmt(c"%.0f", ci_low), cfmt(c"%.0f", ci_high));
 
     let start_time = local_time("%d/%m/%Y %H:%M:%S");
-    // an ofstream that fails to open swallows every write
-    let Ok(f) = std::fs::File::create(&a.output) else { return 0 };
+    let f = std::fs::File::create(&a.output)
+        .unwrap_or_else(|e| fail(format!("meIODy: could not create output {}: {e}", a.output)));
+    let src = if !a.manifest.is_empty() { &a.manifest } else { &a.detect };
     let mut o = std::io::BufWriter::with_capacity(1 << 20, f);
-    let mut s = format!("#DetectFile {}\n#ForkFiles {} {}\n#OriginFile {}\n#TerminationFile {}\n", a.detect, a.l_fork, a.r_fork, a.origin, a.termination);
+    let mut s = format!("#DetectFile {src}\n#ForkFiles {} {}\n#OriginFile {}\n#TerminationFile {}\n", a.l_fork, a.r_fork, a.origin, a.termination);
     s += &format!("#SystemStartTime {start_time}\n#Software {}\n#Version {VERSION}\n#Commit {}\n", crate::data_io::exe_path(), crate::data_io::git_commit());
     s += &format!("#MeanForkSpeed {}\n#OptimalFiringRate {}\n", cfmt(c"%.3f", speed), cfmt(c"%.6e", best_fr));
     s += &format!("#EnergyDistance {}\n#MedianIOD {}\n", cfmt(c"%.6f", best_w), cfmt(c"%.1f", best_iod));
@@ -1027,5 +1519,38 @@ mod tests {
             let slow = if down { label_bounds(&t, (cl..=ch).rev(), p0, e, p1) } else { label_bounds(&t, cl..=ch, p0, e, p1) };
             assert_eq!(fast, slow);
         }
+    }
+
+    #[test]
+    fn light_cone_matches_exact_kjma_iod_and_mle() {
+        let true_fr = 1.5e-4; // kb^-1 min^-1
+        let v = 1.5; // kb/min -> exact mean IOD = 2/sqrt(pi) * sqrt(1.5 / 1.5e-4) = 112.84 kb
+        let exact_mean = kjma_mean_iod(true_fr, v);
+        let mut g = Mt19937::new(12345);
+        let mut iods = Vec::new();
+        for _ in 0..200 {
+            let (fired, _) = light_cone_sim(2000.0, v, true_fr, &mut g);
+            for w in fired.windows(2) {
+                iods.push(w[1].0 - w[0].0);
+            }
+        }
+        let sim_mean = vector_mean(&iods);
+        assert!(
+            ((sim_mean - exact_mean) / exact_mean).abs() < 0.05,
+            "light-cone sim mean IOD {sim_mean:.2} should match exact KJMA {exact_mean:.2}"
+        );
+
+        // Generate active reads from light-cone sim and check KJMA MLE recovers true IOD in milliseconds.
+        let read_lens = vec![40, 60, 80, 100, 120, 160, 200];
+        let (behind, ahead, _) = sample_light_cone_distances(true_fr, v, &read_lens, 5.0, 5.0, 600);
+        let singles: Vec<(f64, f64)> = behind.iter().zip(&ahead).map(|(&b, &a)| (b, a)).collect();
+        let len_hist = eff_len_histogram(&read_lens, v * 10.0);
+        assert!(singles.len() > 200);
+        let (_, est_iod, ci_lo, ci_hi, _) = fit_kjma_exact(v, 10.0, &singles, &[], &len_hist, false);
+        assert!(
+            ((est_iod - exact_mean) / exact_mean).abs() < 0.20,
+            "KJMA MLE {est_iod:.1} kb vs exact {exact_mean:.1} kb (CI [{ci_lo:.1}, {ci_hi:.1}])"
+        );
+        assert!(ci_lo < est_iod && est_iod < ci_hi);
     }
 }

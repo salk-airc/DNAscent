@@ -229,6 +229,9 @@ struct BandScratch {
     sigmas: Vec<f64>,
     k0s: Vec<f64>,
     last_kmer: Vec<f32>,
+    cur: Vec<f32>,
+    prev1: Vec<f32>,
+    prev2: Vec<f32>,
 }
 
 thread_local! {
@@ -244,6 +247,9 @@ thread_local! {
             sigmas: Vec::new(),
             k0s: Vec::new(),
             last_kmer: Vec::new(),
+            cur: Vec::new(),
+            prev1: Vec::new(),
+            prev2: Vec::new(),
         })
     };
 }
@@ -289,16 +295,17 @@ unsafe fn fill_band_avx2(out: &mut [f32], trace: &mut [u8], diag: &[f32], up: &[
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn fill_band(out: &mut [f32], trace: &mut [u8], diag: &[f32], up: &[f32], left: &[f32], x: &[f64], mu: &[f64], sigma: &[f64], k0: &[f64], lp: (f64, f64, f64)) {
+fn fill_band(use_avx2: bool, out: &mut [f32], trace: &mut [u8], diag: &[f32], up: &[f32], left: &[f32], x: &[f64], mu: &[f64], sigma: &[f64], k0: &[f64], lp: (f64, f64, f64)) {
     #[cfg(target_arch = "x86_64")]
     {
-        if is_x86_feature_detected!("avx2") {
+        if use_avx2 {
             unsafe {
                 fill_band_avx2(out, trace, diag, up, left, x, mu, sigma, k0, lp);
             }
             return;
         }
     }
+    let _ = use_avx2;
     fill_band_impl(out, trace, diag, up, left, x, mu, sigma, k0, lp);
 }
 
@@ -311,6 +318,10 @@ fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_r
         r.event_alignment.clear();
         return (Vec::new(), Vec::new());
     }
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
     let n_kmers = r.basecall.len() - k + 1;
     let bandwidth = cfg.banded.bandwidth as i64;
     let half = bandwidth / 2;
@@ -324,8 +335,16 @@ fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_r
     let n_cols = n_kmers + 1;
     let n_bands = n_rows + n_cols;
     let bw = bandwidth as usize;
-    let (mut cur, mut prev1, mut prev2) = (vec![f32::NEG_INFINITY; bw + 2], vec![f32::NEG_INFINITY; bw + 2], vec![f32::NEG_INFINITY; bw + 2]);
     let mut sc = BAND_SCRATCH.with(|c| c.take());
+    sc.cur.clear();
+    sc.cur.resize(bw + 2, f32::NEG_INFINITY);
+    sc.prev1.clear();
+    sc.prev1.resize(bw + 2, f32::NEG_INFINITY);
+    sc.prev2.clear();
+    sc.prev2.resize(bw + 2, f32::NEG_INFINITY);
+    let mut cur = std::mem::take(&mut sc.cur);
+    let mut prev1 = std::mem::take(&mut sc.prev1);
+    let mut prev2 = std::mem::take(&mut sc.prev2);
     sc.last_kmer.clear();
     sc.last_kmer.resize(n_events, f32::NEG_INFINITY);
     sc.trace.clear();
@@ -414,7 +433,7 @@ fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_r
             if precomputed {
                 let xi = (n_events as i64 - 1 - ll[b].0 + min_off) as usize;
                 let lp = (lp_step, lp_stay, lp_skip);
-                fill_band(&mut cur[lo + 1..lo + 1 + n], tr, &prev2[diag..], &prev1[up..], &prev1[left..], &xs_rev[xi..], &mus[ki..], &sigmas[ki..], &k0s[ki..], lp);
+                fill_band(use_avx2, &mut cur[lo + 1..lo + 1 + n], tr, &prev2[diag..], &prev1[up..], &prev1[left..], &xs_rev[xi..], &mus[ki..], &sigmas[ki..], &k0s[ki..], lp);
             } else {
                 for i in 0..n {
                     let lp_em = emission((ll[b].0 - min_off) as usize - i, ki + i);
@@ -509,8 +528,160 @@ fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_r
     } else if cleaned_signals.len() < 100 || cleaned_ranks.len() < 100 {
         r.event_alignment.clear();
     }
+    sc.cur = cur;
+    sc.prev1 = prev1;
+    sc.prev2 = prev2;
+    if sc.trace.capacity() > 32 * 1024 * 1024 {
+        sc.trace = Vec::new();
+    }
     BAND_SCRATCH.with(|c| c.set(sc));
     (cleaned_signals, cleaned_ranks)
+}
+
+fn median_f64(v: &mut [f64]) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    let mid = v.len() / 2;
+    let (_, m, _) = v.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    *m
+}
+
+/// Fast O(N) signal-to-reference alignment using Dorado's `mv:B:c` move table and O(N) median/MAD + Huber IRLS scaling.
+pub fn align_from_moves(r: &mut Read) -> bool {
+    let Some((stride, moves)) = crate::hts::aux_move_table(&r.record) else {
+        return false;
+    };
+    let cfg = config();
+    let k = cfg.kmer_len;
+    let qlen = r.basecall.len();
+    let ref_len = r.reference_seq.len();
+    if qlen < k || ref_len < k || r.raw.is_empty() {
+        return false;
+    }
+    let mut base_lo = Vec::with_capacity(qlen);
+    let mut base_hi = Vec::with_capacity(qlen);
+    let mut last_start: Option<usize> = None;
+    for (step, &mv) in moves.iter().enumerate() {
+        if mv == 1 {
+            let s = step * stride;
+            if let Some(prev) = last_start {
+                base_lo.push(prev);
+                base_hi.push(s.min(r.raw.len()));
+            }
+            last_start = Some(s);
+        }
+    }
+    if let Some(prev) = last_start {
+        base_lo.push(prev);
+        base_hi.push((moves.len() * stride).min(r.raw.len()));
+    }
+    if base_lo.len() != qlen {
+        return false;
+    }
+
+    let mut raw_means = Vec::with_capacity(ref_len);
+    let mut mod_means = Vec::with_capacity(ref_len);
+    let half_k = k / 2;
+    for ri in 0..=ref_len - k {
+        let km = &r.reference_seq[ri..ri + k];
+        if !km.iter().all(|&b| matches!(b, b'A' | b'C' | b'G' | b'T')) {
+            continue;
+        }
+        let idx_ref = ri + half_k;
+        if !r.ref_to_query.contains(idx_ref) || (r.ref_to_del.contains(idx_ref) && r.ref_to_del.at(idx_ref)) {
+            continue;
+        }
+        let q = r.ref_to_query.at(idx_ref) as usize;
+        if q >= qlen {
+            continue;
+        }
+        let (lo, hi) = (base_lo[q], base_hi[q]);
+        if lo >= hi || hi > r.raw.len() {
+            continue;
+        }
+        let mean = r.raw[lo..hi].iter().sum::<f64>() / (hi - lo) as f64;
+        if mean > 0.0 && mean < 250.0 {
+            raw_means.push(mean);
+            mod_means.push(cfg.pore_model[crate::data_io::kmer2index(km, k)].0);
+        }
+    }
+    if raw_means.len() < 50 {
+        return false;
+    }
+
+    let mut tmp_r = raw_means.clone();
+    let mut tmp_m = mod_means.clone();
+    let med_r = median_f64(&mut tmp_r);
+    let med_m = median_f64(&mut tmp_m);
+    for v in &mut tmp_r {
+        *v = (*v - med_r).abs();
+    }
+    for v in &mut tmp_m {
+        *v = (*v - med_m).abs();
+    }
+    let mad_r = median_f64(&mut tmp_r);
+    let mad_m = median_f64(&mut tmp_m);
+    if mad_r <= 1e-9 || mad_m <= 1e-9 {
+        return false;
+    }
+    let mut scale = mad_r / mad_m;
+    let mut shift = med_r - scale * med_m;
+
+    let delta = 1.5;
+    for _ in 0..4 {
+        let (mut sw, mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for (&rm, &mm) in raw_means.iter().zip(&mod_means) {
+            let resid = ((rm - shift) / scale - mm).abs();
+            let w = if resid <= delta { 1.0 } else { delta / resid };
+            sw += w;
+            sx += w * mm;
+            sy += w * rm;
+            sxx += w * mm * mm;
+            sxy += w * mm * rm;
+        }
+        let denom = sw * sxx - sx * sx;
+        if denom.abs() > 1e-12 {
+            let new_scale = (sw * sxy - sx * sy) / denom;
+            let new_shift = (sy - new_scale * sx) / sw;
+            if new_scale.is_finite() && new_scale > 0.0 && new_shift.is_finite() {
+                scale = new_scale;
+                shift = new_shift;
+            }
+        }
+    }
+    r.scalings = PoreParameters { shift, scale, events_per_base: 1.0 };
+
+    for ri in 0..=ref_len - k {
+        let km_slice = &r.reference_seq[ri..ri + k];
+        if !km_slice.iter().all(|&b| matches!(b, b'A' | b'C' | b'G' | b'T')) {
+            continue;
+        }
+        let km: [u8; 9] = km_slice.try_into().unwrap();
+        let idx_ref = ri + half_k;
+        if !r.ref_to_query.contains(idx_ref) {
+            continue;
+        }
+        let q = r.ref_to_query.at(idx_ref) as usize;
+        if q >= qlen {
+            continue;
+        }
+        let (lo, hi) = (base_lo[q], base_hi[q]);
+        if lo >= hi || hi > r.raw.len() {
+            continue;
+        }
+        let event_coord = if r.is_reverse {
+            (r.ref_end - idx_ref as i32 - 1) as u32
+        } else {
+            (r.ref_start + idx_ref as i32) as u32
+        };
+        for raw_i in lo..hi {
+            let scaled = (r.raw[raw_i] - shift) / scale;
+            r.add_signal(&km, event_coord, q as u32, idx_ref as u32, scaled);
+        }
+    }
+    r.qc_passed = r.ref_coord_to_ap.len() > 0;
+    r.qc_passed
 }
 
 fn quantile_medians(data: &[f64], nq: usize) -> Vec<f64> {
@@ -652,7 +823,7 @@ mod tests {
         let k0: Vec<f64> = sigma.iter().map(|&s| c0 as f64 - crate::probability::eln(s)).collect();
         let (lp_step, lp_stay, lp_skip) = ((0.5f64).ln(), (0.3f64).ln(), (1e-30f64).ln());
         let (mut out, mut trace) = (vec![0f32; n], vec![9u8; n]);
-        fill_band(&mut out, &mut trace, &diag, &up, &left, &xs, &mu, &sigma, &k0, (lp_step, lp_stay, lp_skip));
+        fill_band(true, &mut out, &mut trace, &diag, &up, &left, &xs, &mu, &sigma, &k0, (lp_step, lp_stay, lp_skip));
         for i in 0..n {
             let lp_em = log_emission(xs[i], mu[i], sigma[i], crate::probability::eln(sigma[i]), c0);
             let d = ((diag[i] as f64 + lp_step) + lp_em as f64) as f32;

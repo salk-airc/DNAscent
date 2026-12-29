@@ -12,8 +12,8 @@ pub fn run_ordered<T: Send, R: Send>(
 ) {
     let workers = threads.max(1);
     let (tx_in, rx_in) = sync_channel::<(usize, T)>(4 * workers);
-    // bounded output channel prevents unbounded RAM growth if one slow read stalls in-order emission
-    let (tx_out, rx_out) = sync_channel::<(usize, R)>(8 * workers);
+    // 32 * workers output buffer prevents head-of-line GPU stalls behind ultra-long reads while staying memory-bounded
+    let (tx_out, rx_out) = sync_channel::<(usize, R)>(32 * workers);
     let work = &work;
     std::thread::scope(|sc| {
         let rx_in = Arc::new(Mutex::new(rx_in));
