@@ -29,6 +29,7 @@ jobs:
   macos-metal:
     if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
+    continue-on-error: true
     permissions:
       contents: write
     steps:
