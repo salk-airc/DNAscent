@@ -1,0 +1,19 @@
+[project]
+name = "dnascent-train"
+version = "5.0.0"
+description = "PyTorch distillation, model export, and simulation-based inference for DNAscent 5"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "safetensors>=0.4",
+    "torch>=2.2",
+]
+
+[project.scripts]
+dnascent-export-st = "export_safetensors:main"
+dnascent-distill = "distill:main"
+dnascent-sbi-meiody = "sbi_meIODy:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
