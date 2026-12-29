@@ -28,7 +28,7 @@ jobs:
 
   macos-metal:
     if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
-    runs-on: macos-14
+    runs-on: macos-latest
     permissions:
       contents: write
     steps:
@@ -47,10 +47,10 @@ jobs:
           cp dnn_models/detect_model_BrdUEdU_DNAr10_4_1/model.safetensors dist/DNAscent/dnn_models/detect_model_BrdUEdU_DNAr10_4_1/
           tar -czf DNAscent-macos-arm64.tar.gz -C dist DNAscent
       - name: Attach tarball to release
-        if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${{ github.event.release.tag_name }}" DNAscent-macos-arm64.tar.gz --clobber
+          TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || github.event.inputs.version }}
+        run: gh release upload "$TAG" DNAscent-macos-arm64.tar.gz --clobber
 
   build:
     needs: test
