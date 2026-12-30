@@ -6,7 +6,7 @@
 use crate::alignment::{eventalign, Gauss};
 use crate::cnn::{Net, StudentV5, RAWDEPTH};
 use crate::common::{fmt_f, get_ext, reverse_complement, stoi, strip_extension, throw, VERSION};
-use crate::data_io::{config, exe_path, git_commit, import_reference_pfasta, kmer2index, parse_index, IndexEntry};
+use crate::data_io::{config, exe_path, git_commit, import_reference_pfasta, kmer2index, parse_index};
 use crate::events::{align_from_moves, normalise_events};
 use crate::hts::{aux_str, mapq, ref_span, seq_len, BamReader, BamWriter, Record};
 use crate::pod5::CompactPod5Index;
@@ -398,7 +398,7 @@ fn emit_detect_line(out_str: &mut String, coord: u32, edu: f64, brdu: f64, kmer:
 }
 
 /// Computes compact 6-dim signal summary `(mean, std, q25, q50, q75, log_dx)` for the v5 T-only student.
-fn run_v5_student(r: &mut Read, student: &StudentV5, human_readable: bool, record_ref_calls: bool) {
+fn extract_v5_features(r: &Read) -> (Vec<u32>, Vec<u32>, Vec<f32>, Vec<(u32, u32, u32, [u8; 9])>) {
     let mut t_core = Vec::new();
     let mut t_res = Vec::new();
     let mut t_stats = Vec::new();
@@ -432,7 +432,10 @@ fn run_v5_student(r: &mut Read, student: &StudentV5, human_readable: bool, recor
         t_stats.extend_from_slice(&[mean, std, q25, q50, q75, (dx + 1.0).ln()]);
         t_info.push((ap.coord, ap.ref_idx, ap.query_idx, ap.kmer));
     }
-    let out = student.predict_t(&t_core, &t_res, &t_stats);
+    (t_core, t_res, t_stats, t_info)
+}
+
+fn finish_v5_output(r: &mut Read, t_info: &[(u32, u32, u32, [u8; 9])], out: &[f32], human_readable: bool, record_ref_calls: bool) {
     if human_readable {
         use std::fmt::Write as _;
         r.hr_detect_out.reserve(t_info.len() * 34 + 96);
@@ -471,10 +474,25 @@ fn run_v5_student(r: &mut Read, student: &StudentV5, human_readable: bool, recor
     }
 }
 
+fn run_v5_student(r: &mut Read, student: &StudentV5, human_readable: bool, record_ref_calls: bool) {
+    let (t_core, t_res, t_stats, t_info) = extract_v5_features(r);
+    let out = student.predict_t(&t_core, &t_res, &t_stats);
+    finish_v5_output(r, &t_info, &out, human_readable, record_ref_calls);
+}
+
 pub fn run_cnn(r: &mut Read, model: &Net, human_readable: bool, record_ref_calls: bool) {
-    if let Net::V5(student) = model {
-        run_v5_student(r, student, human_readable, record_ref_calls);
-        return;
+    match model {
+        Net::V5(student) => {
+            run_v5_student(r, student, human_readable, record_ref_calls);
+            return;
+        }
+        Net::V5Gpu(pool) => {
+            let (t_core, t_res, t_stats, t_info) = extract_v5_features(r);
+            let out = pool.predict_t(t_core, t_res, t_stats);
+            finish_v5_output(r, &t_info, &out, human_readable, record_ref_calls);
+            return;
+        }
+        _ => {}
     }
     let n = r.ref_coord_to_ap.len();
     if n == 0 {
@@ -673,26 +691,236 @@ fn reorder_records_by_pod5(
     })
 }
 
+struct PreparedGpu {
+    read: Read,
+    info: Vec<(u32, u32, u32, [u8; 9])>,
+    t_only: bool,
+    rx: std::sync::mpsc::Receiver<Vec<f32>>,
+}
+
+enum Stage1Out {
+    Done(Outcome),
+    Pending(Box<PreparedGpu>),
+}
+
+/// CPU-only Stage 1 for GPU runs: loads signal, aligns events, submits tensors non-blocking to GPU,
+/// and returns immediately so the CPU worker thread never sleeps waiting for GPU completion.
+fn prepare_and_submit_gpu(
+    rec: Record,
+    names: &[String],
+    source: &ReadSource<'_>,
+    reference: &HashMap<String, String>,
+    model: &Net,
+    a: &Args,
+) -> Stage1Out {
+    let mut r = Read::new_from_source(rec, names, source, reference);
+    if r.ref_mismatch {
+        ref_mismatch_exit(&r);
+    }
+    if r.missing {
+        return Stage1Out::Done(Outcome::Missing(r.read_id));
+    }
+    load_signal(&mut r);
+    if r.raw.is_empty() {
+        return Stage1Out::Done(Outcome::Failed);
+    }
+    let used_moves = a.use_moves && align_from_moves(&mut r);
+    if !used_moves {
+        normalise_events(&mut r, false);
+        if r.event_alignment.is_empty() {
+            return Stage1Out::Done(Outcome::Failed);
+        }
+        eventalign(&mut r, config().window_length_align, false);
+    }
+    if !r.qc_passed || r.ref_coord_to_ap.len() == 0 {
+        return Stage1Out::Done(Outcome::Failed);
+    }
+    // Release heavy alignment buffers before queueing behind GPU so in-flight memory stays small.
+    r.raw = Vec::new();
+    r.events = Vec::new();
+    r.event_alignment = Vec::new();
+    r.reference_seq = Vec::new();
+    r.basecall = Vec::new();
+    match model {
+        Net::Gpu(pool) => {
+            let n = r.ref_coord_to_ap.len();
+            let mut core = Vec::with_capacity(n);
+            let mut res = Vec::with_capacity(n);
+            let mut sig = Vec::with_capacity(n * RAWDEPTH);
+            let mut info = Vec::with_capacity(n);
+            for ap in r.positions() {
+                core.push(ap.core_index());
+                res.push(ap.residual_index());
+                sig.extend_from_slice(ap.signal);
+                info.push((ap.coord, ap.ref_idx, ap.query_idx, ap.kmer));
+            }
+            r.ref_coord_to_ap = Default::default();
+            let rx = pool.submit_owned(core, res, sig);
+            Stage1Out::Pending(Box::new(PreparedGpu { read: r, info, t_only: false, rx }))
+        }
+        Net::V5Gpu(pool) => {
+            let (t_core, t_res, t_stats, info) = extract_v5_features(&r);
+            r.ref_coord_to_ap = Default::default();
+            let rx = pool.submit_t(t_core, t_res, t_stats);
+            Stage1Out::Pending(Box::new(PreparedGpu { read: r, info, t_only: true, rx }))
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn finish_gpu_outcome(mut p: Box<PreparedGpu>, human_readable: bool) -> Outcome {
+    let out = p.rx.recv().expect("GPU thread stopped");
+    let r = &mut p.read;
+    if human_readable {
+        use std::fmt::Write as _;
+        r.hr_detect_out.reserve(p.info.len() * (if p.t_only { 34 } else { 10 }) + 96);
+        let _ = writeln!(r.hr_detect_out, ">{} {} {} {} {}", r.read_id, r.reference_mapped_to, r.ref_start, r.ref_end, r.strand);
+        if r.is_reverse {
+            for idx in (0..p.info.len()).rev() {
+                let (coord, _, _, kmer) = p.info[idx];
+                if !p.t_only && kmer[4] != b'T' {
+                    continue;
+                }
+                emit_detect_line(&mut r.hr_detect_out, coord, out[3 * idx + 2] as f64, out[3 * idx + 1] as f64, &kmer, true);
+            }
+        } else {
+            for (idx, &(coord, _, _, kmer)) in p.info.iter().enumerate() {
+                if !p.t_only && kmer[4] != b'T' {
+                    continue;
+                }
+                emit_detect_line(&mut r.hr_detect_out, coord, out[3 * idx + 2] as f64, out[3 * idx + 1] as f64, &kmer, false);
+            }
+        }
+        let mr = ManifestRow { read_id: r.read_id.clone(), chrom: r.reference_mapped_to.clone(), ref_start: r.ref_start, ref_end: r.ref_end, strand: r.strand };
+        Outcome::DoneText(std::mem::take(&mut r.hr_detect_out), mr)
+    } else {
+        let mut mod_calls = Vec::with_capacity(if p.t_only { p.info.len() } else { p.info.len() / 4 + 16 });
+        for (idx, &(_, ref_idx, query_idx, kmer)) in p.info.iter().enumerate() {
+            if !p.t_only && kmer[4] != b'T' {
+                continue;
+            }
+            if !r.ref_to_del.at(ref_idx as usize) {
+                mod_calls.push((query_idx, out[3 * idx + 2] as f64, out[3 * idx + 1] as f64));
+            }
+        }
+        r.write_mod_bam_calls(&mut mod_calls);
+        let mr = ManifestRow { read_id: r.read_id.clone(), chrom: r.reference_mapped_to.clone(), ref_start: r.ref_start, ref_end: r.ref_end, strand: r.strand };
+        Outcome::DoneBam(Box::new(std::mem::take(&mut r.record)), mr)
+    }
+}
+
+/// Decoupled 2-stage ordered GPU pipeline: `threads` CPU workers align & submit non-blocking to GPU
+/// while dedicated formatter workers collect GPU outputs and write in strict input order.
+fn run_gpu_decoupled(
+    threads: usize,
+    input: impl Iterator<Item = Record> + Send,
+    names: &[String],
+    source: &ReadSource<'_>,
+    reference: &HashMap<String, String>,
+    model: &Net,
+    a: &Args,
+    mut sink: impl FnMut(Outcome),
+) {
+    use std::collections::BTreeMap;
+    use std::sync::mpsc::sync_channel;
+    use std::sync::{Arc, Mutex};
+
+    let workers = threads.max(1);
+    let fmt_workers = (workers / 4).clamp(2, 8);
+    let inflight_cap = (8 * workers).clamp(64, 512);
+    let (tx_in, rx_in) = sync_channel::<(usize, Record)>(4 * workers);
+    let (tx_mid, rx_mid) = sync_channel::<(usize, Stage1Out)>(inflight_cap);
+    let (tx_out, rx_out) = sync_channel::<(usize, Outcome)>(inflight_cap);
+
+    std::thread::scope(|sc| {
+        let rx_in = Arc::new(Mutex::new(rx_in));
+        let rx_mid = Arc::new(Mutex::new(rx_mid));
+
+        sc.spawn(move || {
+            for (i, rec) in input.enumerate() {
+                if tx_in.send((i, rec)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        for _ in 0..workers {
+            let rx_in = Arc::clone(&rx_in);
+            let tx_mid = tx_mid.clone();
+            sc.spawn(move || loop {
+                let next = rx_in.lock().unwrap().recv();
+                match next {
+                    Ok((i, rec)) => {
+                        let item = prepare_and_submit_gpu(rec, names, source, reference, model, a);
+                        if tx_mid.send((i, item)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            });
+        }
+        drop(rx_in);
+        drop(tx_mid);
+
+        for _ in 0..fmt_workers {
+            let rx_mid = Arc::clone(&rx_mid);
+            let tx_out = tx_out.clone();
+            let hr = a.human_readable;
+            sc.spawn(move || loop {
+                let next = rx_mid.lock().unwrap().recv();
+                match next {
+                    Ok((i, item)) => {
+                        let outcome = match item {
+                            Stage1Out::Done(o) => o,
+                            Stage1Out::Pending(p) => finish_gpu_outcome(p, hr),
+                        };
+                        if tx_out.send((i, outcome)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            });
+        }
+        drop(rx_mid);
+        drop(tx_out);
+
+        let mut next = 0usize;
+        let mut pending = BTreeMap::new();
+        for (i, o) in rx_out {
+            pending.insert(i, o);
+            while let Some(o) = pending.remove(&next) {
+                sink(o);
+                next += 1;
+            }
+        }
+    });
+}
+
 pub fn detect_main(argv: &[String]) -> i32 {
     let a = parse_args(argv);
-    let legacy_index: Option<HashMap<String, IndexEntry>> = if !a.index.is_empty() { Some(parse_index(&a.index)) } else { None };
-    let compact_index: Option<CompactPod5Index> = if legacy_index.is_none() {
-        print!("Scanning POD5 directory... ");
-        let _ = std::io::stdout().flush();
-        let idx = CompactPod5Index::scan_dir(&a.pod5_dir);
-        println!("ok ({} files, {} reads).", idx.files.len(), idx.map.len());
-        Some(idx)
-    } else {
-        None
-    };
-
     let model_dir = if !a.model_path.is_empty() {
         a.model_path.clone()
     } else {
         format!("{}{}", exe_path(), config().fn_dnn_model)
     };
-    let model = if a.use_hmm { None } else { Some(Net::load(&model_dir, a.gpu.as_deref())) };
-    let reference = import_reference_pfasta(&a.reference);
+
+    // Load index, reference FASTA, and GPU/CPU model in parallel to hide startup latency.
+    let (legacy_index, compact_index, reference, model) = std::thread::scope(|sc| {
+        let h_model = sc.spawn(|| if a.use_hmm { None } else { Some(Net::load(&model_dir, a.gpu.as_deref())) });
+        let h_ref = sc.spawn(|| import_reference_pfasta(&a.reference));
+        let (leg, cmp) = if !a.index.is_empty() {
+            (Some(parse_index(&a.index)), None)
+        } else {
+            print!("Scanning POD5 directory... ");
+            let _ = std::io::stdout().flush();
+            let idx = CompactPod5Index::scan_dir(&a.pod5_dir);
+            println!("ok ({} files, {} reads).", idx.files.len(), idx.map.len());
+            (None, Some(idx))
+        };
+        (leg, cmp, h_ref.join().unwrap(), h_model.join().unwrap())
+    });
 
     print!("Opening bam file... ");
     let reader = BamReader::open(&a.bam, a.threads.min(4)).unwrap_or_else(|_| throw("IOerror", format!("Could not open file: {}", a.bam)));
@@ -707,7 +935,7 @@ pub fn detect_main(argv: &[String]) -> i32 {
     let mut out = if a.human_readable {
         let f = std::fs::File::create(&a.output).unwrap_or_else(|_| throw("IOerror", format!("Could not open file: {}", a.output)));
         let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
-        let compute = if matches!(model, Some(Net::Gpu(_))) { "GPU" } else { "CPU" };
+        let compute = if matches!(model, Some(Net::Gpu(_) | Net::V5Gpu(_))) { "GPU" } else { "CPU" };
         w.write_all(header(&a, compute).as_bytes()).unwrap();
         Out::Text(w)
     } else {
@@ -765,6 +993,7 @@ pub fn detect_main(argv: &[String]) -> i32 {
         }
     };
 
+    let is_gpu_async = matches!(model_ref, Some(Net::Gpu(_) | Net::V5Gpu(_)));
     if a.reorder_by_pod5 {
         let mut key_map: HashMap<String, (u32, u32, u32)> = HashMap::new();
         if let Some(idx) = &legacy_index {
@@ -782,8 +1011,14 @@ pub fn detect_main(argv: &[String]) -> i32 {
             }
         }
         let reordered = reorder_records_by_pod5(base_records, key_map);
-        let work = |rec| process(rec, &names, &source, &reference, model_ref, &a);
-        crate::pipeline::run_ordered(a.threads, reordered, work, &mut sink);
+        if is_gpu_async {
+            run_gpu_decoupled(a.threads, reordered, &names, &source, &reference, model_ref.unwrap(), &a, &mut sink);
+        } else {
+            let work = |rec| process(rec, &names, &source, &reference, model_ref, &a);
+            crate::pipeline::run_ordered(a.threads, reordered, work, &mut sink);
+        }
+    } else if is_gpu_async {
+        run_gpu_decoupled(a.threads, base_records, &names, &source, &reference, model_ref.unwrap(), &a, &mut sink);
     } else {
         let work = |rec| process(rec, &names, &source, &reference, model_ref, &a);
         crate::pipeline::run_ordered(a.threads, base_records, work, &mut sink);

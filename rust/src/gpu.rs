@@ -1,18 +1,22 @@
 //! Detect CNN on GPU: NVIDIA CUDA driver (PTX + 2-slot async pipeline + CUDA Graphs) or wgpu (Vulkan/Metal).
 //! Multi-GPU runs use a shared work-stealing job queue pulled on demand by all GPU device threads, initialized in parallel.
 
-use crate::cnn::{Model, HID, RAWDEPTH};
+use crate::cnn::{Model, StudentV5, HID, RAWDEPTH};
 use libloading::Library;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 
 const PTX: &str = include_str!("kernels.ptx");
 pub(crate) const ROWS: usize = 65536;
+const SLOTS: usize = 3;
 const TILE: usize = 16384;
 const MARGIN: usize = 128;
 const GAP: usize = 8;
+const V5_MARGIN: usize = 64;
+const V5_GAP: usize = 25;
+const V5_STATS: usize = 6;
 const CU_STREAM_NON_BLOCKING: u32 = 1;
 const CU_EVENT_DISABLE_TIMING: u32 = 2;
 const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: u32 = 1;
@@ -219,8 +223,9 @@ struct IoSlot {
 struct Device {
     name: String,
     res: CudaAlloc,
-    s_copy: Handle,
+    s_htod: Handle,
     s_comp: Handle,
+    s_dtoh: Handle,
     f_conv: Handle,
     f_conv_sep: Handle,
     f_dwconv: Handle,
@@ -239,7 +244,7 @@ struct Device {
     dense_b: Ptr,
     x: Ptr,
     buf: [Ptr; 4],
-    slots: [IoSlot; 2],
+    slots: [IoSlot; SLOTS],
     /// Captured CUDA Graphs keyed by `(slot, bucketed_rows)`.
     graph_cache: HashMap<(usize, usize), Handle>,
 }
@@ -251,10 +256,10 @@ fn bucket_rows(rows: usize) -> usize {
         512
     } else if rows <= 1024 {
         1024
-    } else if rows <= 2048 {
-        2048
+    } else if rows <= 16384 {
+        rows.next_multiple_of(1024)
     } else {
-        rows.next_multiple_of(4096).min(ROWS)
+        rows.next_multiple_of(2048).min(ROWS)
     }
 }
 
@@ -330,8 +335,9 @@ impl Device {
         let f_conv = func(&res.api, c"conv")?;
         let f_dense = func(&res.api, c"dense_softmax")?;
 
-        let s_copy = res.new_stream()?;
+        let s_htod = res.new_stream()?;
         let s_comp = res.new_stream()?;
+        let s_dtoh = res.new_stream()?;
 
         let mut p = Vec::with_capacity(2544);
         for v in [&m.gru1.w, &m.gru1.bi, &m.gru1.br, &m.gru1.u, &m.gru2.w, &m.gru2.bi, &m.gru2.br, &m.gru2.u] {
@@ -385,12 +391,13 @@ impl Device {
                 dtoh_done: res.new_event()?,
             })
         };
-        let slots = [mk_slot(&mut res)?, mk_slot(&mut res)?];
+        let slots = [mk_slot(&mut res)?, mk_slot(&mut res)?, mk_slot(&mut res)?];
         Ok(Device {
             name,
             res,
-            s_copy,
+            s_htod,
             s_comp,
+            s_dtoh,
             f_conv,
             f_conv_sep,
             f_dwconv,
@@ -538,11 +545,11 @@ impl Device {
         let graph_exec = self.get_or_capture_graph(slot, brows)?;
         let s = &self.slots[slot];
         let api = &self.res.api;
-        api.check(unsafe { (api.cu_memcpy_htod_async)(s.d_sig, s.h_sig as *const c_void, rows * RAWDEPTH * 4, self.s_copy) }, "cuMemcpyHtoDAsync(sig)")?;
-        api.check(unsafe { (api.cu_memcpy_htod_async)(s.d_core, s.h_core as *const c_void, rows * 4, self.s_copy) }, "cuMemcpyHtoDAsync(core)")?;
-        api.check(unsafe { (api.cu_memcpy_htod_async)(s.d_res, s.h_res as *const c_void, rows * 4, self.s_copy) }, "cuMemcpyHtoDAsync(res)")?;
-        api.check(unsafe { (api.cu_memcpy_htod_async)(s.d_valid, s.h_valid as *const c_void, brows, self.s_copy) }, "cuMemcpyHtoDAsync(valid)")?;
-        api.check(unsafe { (api.cu_event_record)(s.htod_done, self.s_copy) }, "cuEventRecord(htod)")?;
+        api.check(unsafe { (api.cu_memcpy_htod_async)(s.d_sig, s.h_sig as *const c_void, rows * RAWDEPTH * 4, self.s_htod) }, "cuMemcpyHtoDAsync(sig)")?;
+        api.check(unsafe { (api.cu_memcpy_htod_async)(s.d_core, s.h_core as *const c_void, rows * 4, self.s_htod) }, "cuMemcpyHtoDAsync(core)")?;
+        api.check(unsafe { (api.cu_memcpy_htod_async)(s.d_res, s.h_res as *const c_void, rows * 4, self.s_htod) }, "cuMemcpyHtoDAsync(res)")?;
+        api.check(unsafe { (api.cu_memcpy_htod_async)(s.d_valid, s.h_valid as *const c_void, brows, self.s_htod) }, "cuMemcpyHtoDAsync(valid)")?;
+        api.check(unsafe { (api.cu_event_record)(s.htod_done, self.s_htod) }, "cuEventRecord(htod)")?;
 
         api.check(unsafe { (api.cu_stream_wait_event)(self.s_comp, s.htod_done, 0) }, "cuStreamWaitEvent(htod)")?;
         if let Some(ge) = graph_exec {
@@ -553,9 +560,9 @@ impl Device {
         }
         api.check(unsafe { (api.cu_event_record)(s.comp_done, self.s_comp) }, "cuEventRecord(comp)")?;
 
-        api.check(unsafe { (api.cu_stream_wait_event)(self.s_copy, s.comp_done, 0) }, "cuStreamWaitEvent(comp)")?;
-        api.check(unsafe { (api.cu_memcpy_dtoh_async)(s.h_out as *mut c_void, s.d_out, rows * 12, self.s_copy) }, "cuMemcpyDtoHAsync")?;
-        api.check(unsafe { (api.cu_event_record)(s.dtoh_done, self.s_copy) }, "cuEventRecord(dtoh)")
+        api.check(unsafe { (api.cu_stream_wait_event)(self.s_dtoh, s.comp_done, 0) }, "cuStreamWaitEvent(comp)")?;
+        api.check(unsafe { (api.cu_memcpy_dtoh_async)(s.h_out as *mut c_void, s.d_out, rows * 12, self.s_dtoh) }, "cuMemcpyDtoHAsync")?;
+        api.check(unsafe { (api.cu_event_record)(s.dtoh_done, self.s_dtoh) }, "cuEventRecord(dtoh)")
     }
 
     fn finish_async(&self, slot: usize, rows: usize) -> Result<&[f32], String> {
@@ -715,8 +722,10 @@ fn complete_batch(placed: Vec<(u64, usize, usize)>, out: &[f32], jobs: &mut Hash
 }
 
 fn serve_cuda(mut dev: Device, q: Arc<SharedQueue>) {
-    // Overlap early once >= 16k rows are queued; otherwise retire the in-flight batch first to coalesce fuller batches.
+    // Overlap early once >= 16k rows are queued; otherwise retire the oldest in-flight batch first to coalesce fuller batches.
     const MIN_OVERLAP_ROWS: usize = ROWS / 4;
+    let prof = std::env::var_os("DNASCENT_GPU_PROFILE").is_some();
+    let (mut n_batches, mut sum_rows, mut wait_ns, mut pack_ns, mut sync_ns) = (0u64, 0u64, 0u128, 0u128, 0u128);
 
     let mut jobs: HashMap<u64, Job> = HashMap::new();
     let mut ready: VecDeque<u64> = VecDeque::new();
@@ -724,10 +733,10 @@ fn serve_cuda(mut dev: Device, q: Arc<SharedQueue>) {
     let mut ready_rows = 0usize;
     let mut next_id = 0u64;
     let mut next_slot = 0usize;
-    let mut inflight: Option<InFlight> = None;
+    let mut inflight: VecDeque<InFlight> = VecDeque::with_capacity(SLOTS);
 
     loop {
-        let want = ROWS.saturating_sub(ready_rows);
+        let want = (2 * ROWS).saturating_sub(ready_rows);
         pulled.clear();
         let closed = if want > 0 { q.try_pull_up_to(want, &mut pulled) } else { false };
         for j in pulled.drain(..) {
@@ -738,14 +747,23 @@ fn serve_cuda(mut dev: Device, q: Arc<SharedQueue>) {
             ready.push_back(id);
         }
 
-        if ready.is_empty() || (inflight.is_some() && !closed && ready_rows < MIN_OVERLAP_ROWS) {
-            if let Some(prev) = inflight.take() {
+        if inflight.len() == SLOTS || ready.is_empty() || (!inflight.is_empty() && !closed && ready_rows < MIN_OVERLAP_ROWS) {
+            if let Some(prev) = inflight.pop_front() {
+                let t0 = if prof { Some(std::time::Instant::now()) } else { None };
                 let out = dev.finish_async(prev.slot, prev.rows).unwrap_or_else(|e| crate::common::fail(format!("GPU error: {e}")));
                 complete_batch(prev.placed, out, &mut jobs);
+                if let Some(t0) = t0 {
+                    sync_ns += t0.elapsed().as_nanos();
+                }
                 continue;
             }
             if ready.is_empty() {
-                match q.recv_one() {
+                let t0 = if prof { Some(std::time::Instant::now()) } else { None };
+                let item = q.recv_one();
+                if let Some(t0) = t0 {
+                    wait_ns += t0.elapsed().as_nanos();
+                }
+                match item {
                     Some(j) => {
                         let id = next_id;
                         next_id += 1;
@@ -754,26 +772,40 @@ fn serve_cuda(mut dev: Device, q: Arc<SharedQueue>) {
                         ready.push_back(id);
                         continue;
                     }
-                    None => return,
+                    None => {
+                        if prof && n_batches > 0 {
+                            eprintln!(
+                                "gpuprof_summary\tbatches={n_batches}\tavg_rows={:.0}\tfill={:.3}\twait_ms={:.1}\tpack_ms={:.1}\tsync_ms={:.1}",
+                                sum_rows as f64 / n_batches as f64,
+                                sum_rows as f64 / (n_batches as f64 * ROWS as f64),
+                                wait_ns as f64 / 1e6,
+                                pack_ns as f64 / 1e6,
+                                sync_ns as f64 / 1e6,
+                            );
+                        }
+                        return;
+                    }
                 }
             }
         }
 
         let slot = next_slot;
-        next_slot ^= 1;
+        next_slot = (next_slot + 1) % SLOTS;
+        let t0 = if prof { Some(std::time::Instant::now()) } else { None };
         let (rows, placed) = {
             let (sig, core, res, valid) = dev.host_in_mut(slot);
             pack_batch(&mut ready, &mut jobs, sig, core, res, valid)
         };
+        if let Some(t0) = t0 {
+            pack_ns += t0.elapsed().as_nanos();
+        }
         ready_rows = ready_rows.saturating_sub(rows.saturating_sub(GAP));
+        n_batches += 1;
+        sum_rows += rows as u64;
         if let Err(e) = dev.submit_async(slot, rows) {
             crate::common::fail(format!("GPU error: {e}"));
         }
-
-        if let Some(prev) = inflight.replace(InFlight { slot, rows, placed }) {
-            let out = dev.finish_async(prev.slot, prev.rows).unwrap_or_else(|e| crate::common::fail(format!("GPU error: {e}")));
-            complete_batch(prev.placed, out, &mut jobs);
-        }
+        inflight.push_back(InFlight { slot, rows, placed });
     }
 }
 
@@ -941,7 +973,7 @@ impl GpuPool {
         Ok(GpuPool { queue, threads })
     }
 
-    pub fn predict_owned(&self, core: Vec<u32>, res: Vec<u32>, sig: Vec<f32>) -> Vec<f32> {
+    pub fn submit_owned(&self, core: Vec<u32>, res: Vec<u32>, sig: Vec<f32>) -> Receiver<Vec<f32>> {
         let n = core.len();
         assert_eq!(res.len(), n);
         assert_eq!(sig.len(), n * RAWDEPTH);
@@ -950,7 +982,533 @@ impl GpuPool {
         let (tx, rx) = channel();
         let job = Job { core, res, sig, out: vec![0.0; n * 3], tiles: tiles(n), next: 0, done: 0, tx };
         self.queue.push(job);
-        rx.recv().expect("GPU thread stopped")
+        rx
+    }
+
+    pub fn predict_owned(&self, core: Vec<u32>, res: Vec<u32>, sig: Vec<f32>) -> Vec<f32> {
+        self.submit_owned(core, res, sig).recv().expect("GPU thread stopped")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native CUDA GPU pool for v5 distilled T-only ConvNeXt student (`StudentV5`)
+// ---------------------------------------------------------------------------
+
+struct DV5Block {
+    dw: Ptr,
+    dw_b: Ptr,
+    ln_w: Ptr,
+    ln_b: Ptr,
+    pw1_w: Ptr,
+    pw1_b: Ptr,
+    pw2_w: Ptr,
+    pw2_b: Ptr,
+    k: usize,
+    dilation: usize,
+}
+
+struct V5IoSlot {
+    h_stats: *mut f32,
+    h_core: *mut i32,
+    h_res: *mut i32,
+    h_valid: *mut u8,
+    h_out: *mut f32,
+    d_stats: Ptr,
+    d_core: Ptr,
+    d_res: Ptr,
+    d_valid: Ptr,
+    d_out: Ptr,
+    htod_done: Handle,
+    comp_done: Handle,
+    dtoh_done: Handle,
+}
+
+struct V5Device {
+    name: String,
+    res: CudaAlloc,
+    s_htod: Handle,
+    s_comp: Handle,
+    s_dtoh: Handle,
+    f_stem: Handle,
+    f_dw_ln: Handle,
+    f_gemm_v5: Handle,
+    f_head: Handle,
+    dim: usize,
+    ec: Ptr,
+    er: Ptr,
+    stem_w: Ptr,
+    stem_b: Ptr,
+    blocks: Vec<DV5Block>,
+    head_w: Ptr,
+    head_b: Ptr,
+    buf_x: Ptr,
+    buf_tmp: Ptr,
+    buf_hid: Ptr,
+    slots: [V5IoSlot; SLOTS],
+    graph_cache: HashMap<(usize, usize), Handle>,
+}
+
+impl V5Device {
+    fn new(m: &StudentV5, ordinal: i32) -> Result<V5Device, String> {
+        if m.dim == 0 || m.dim % 64 != 0 || m.dim > 256 {
+            return Err(format!("StudentV5 CUDA requires dim in {{64, 128, 192, 256}}, got {}", m.dim));
+        }
+        let cuda = open(&["libcuda.so.1", "libcuda.so"])?;
+        let cu_init: unsafe extern "C" fn(u32) -> c_int = sym!(cuda, "cuInit");
+        let cu_device_get: unsafe extern "C" fn(*mut c_int, c_int) -> c_int = sym!(cuda, "cuDeviceGet");
+        let cu_primary_ctx_retain: unsafe extern "C" fn(*mut Handle, c_int) -> c_int = sym!(cuda, "cuDevicePrimaryCtxRetain");
+        let cu_ctx_set_current: unsafe extern "C" fn(Handle) -> c_int = sym!(cuda, "cuCtxSetCurrent");
+        let cu_module_load_data: unsafe extern "C" fn(*mut Handle, *const c_void) -> c_int = sym!(cuda, "cuModuleLoadData");
+        let cu_module_get_function: unsafe extern "C" fn(*mut Handle, Handle, *const c_char) -> c_int = sym!(cuda, "cuModuleGetFunction");
+
+        let graphs = (|| -> Result<GraphApi, String> {
+            Ok(GraphApi {
+                begin_capture: sym!(cuda, "cuStreamBeginCapture_v2"),
+                end_capture: sym!(cuda, "cuStreamEndCapture"),
+                instantiate: sym!(cuda, "cuGraphInstantiateWithFlags"),
+                launch: sym!(cuda, "cuGraphLaunch"),
+                destroy_exec: sym!(cuda, "cuGraphExecDestroy"),
+                destroy_graph: sym!(cuda, "cuGraphDestroy"),
+            })
+        })()
+        .ok();
+
+        let api = Api {
+            cu_get_error_string: sym!(cuda, "cuGetErrorString"),
+            cu_mem_alloc: sym!(cuda, "cuMemAlloc_v2"),
+            cu_mem_free: sym!(cuda, "cuMemFree_v2"),
+            cu_mem_alloc_host: sym!(cuda, "cuMemAllocHost_v2"),
+            cu_mem_free_host: sym!(cuda, "cuMemFreeHost"),
+            cu_memcpy_htod: sym!(cuda, "cuMemcpyHtoD_v2"),
+            cu_memcpy_htod_async: sym!(cuda, "cuMemcpyHtoDAsync_v2"),
+            cu_memcpy_dtoh_async: sym!(cuda, "cuMemcpyDtoHAsync_v2"),
+            cu_launch_kernel: sym!(cuda, "cuLaunchKernel"),
+            cu_stream_create: sym!(cuda, "cuStreamCreate"),
+            cu_stream_destroy: sym!(cuda, "cuStreamDestroy_v2"),
+            cu_stream_wait_event: sym!(cuda, "cuStreamWaitEvent"),
+            cu_stream_synchronize: sym!(cuda, "cuStreamSynchronize"),
+            cu_event_create: sym!(cuda, "cuEventCreate"),
+            cu_event_destroy: sym!(cuda, "cuEventDestroy_v2"),
+            cu_event_record: sym!(cuda, "cuEventRecord"),
+            cu_event_synchronize: sym!(cuda, "cuEventSynchronize"),
+            cu_module_unload: sym!(cuda, "cuModuleUnload"),
+            cu_primary_ctx_release: sym!(cuda, "cuDevicePrimaryCtxRelease"),
+            graphs,
+            _libs: vec![cuda],
+        };
+
+        let mut res = CudaAlloc::new(api);
+        res.api.check(unsafe { cu_init(0) }, "cuInit")?;
+        let mut dev = 0;
+        res.api.check(unsafe { cu_device_get(&mut dev, ordinal) }, &format!("cuDeviceGet({ordinal})"))?;
+        let mut ctx = std::ptr::null_mut();
+        res.api.check(unsafe { cu_primary_ctx_retain(&mut ctx, dev) }, "cuDevicePrimaryCtxRetain")?;
+        res.dev = Some(dev);
+        res.api.check(unsafe { cu_ctx_set_current(ctx) }, "cuCtxSetCurrent")?;
+
+        let name = device_name(&res.api._libs[0], dev);
+        let ptx = CString::new(PTX).unwrap();
+        let mut module = std::ptr::null_mut();
+        res.api.check(unsafe { cu_module_load_data(&mut module, ptx.as_ptr() as *const c_void) }, "cuModuleLoadData")?;
+        res.module = module;
+        let func = |api: &Api, name: &CStr| -> Result<Handle, String> {
+            let mut f = std::ptr::null_mut();
+            api.check(unsafe { cu_module_get_function(&mut f, module, name.as_ptr()) }, "cuModuleGetFunction")?;
+            Ok(f)
+        };
+        let f_stem = func(&res.api, c"v5_stem")?;
+        let f_dw_ln = func(&res.api, c"v5_dw_ln")?;
+        let f_gemm_v5 = func(&res.api, c"gemm_1x1_v5")?;
+        let f_head = func(&res.api, c"v5_head_softmax")?;
+
+        let s_htod = res.new_stream()?;
+        let s_comp = res.new_stream()?;
+        let s_dtoh = res.new_stream()?;
+
+        let ec = res.to_device(&m.emb_core)?;
+        let er = res.to_device(&m.emb_res)?;
+        let stem_w = res.to_device(&m.stem_w)?;
+        let stem_b = res.to_device(&m.stem_b)?;
+        let mut blocks = Vec::with_capacity(m.blocks.len());
+        for blk in &m.blocks {
+            blocks.push(DV5Block {
+                dw: res.to_device(&blk.dw)?,
+                dw_b: res.to_device(&blk.dw_b)?,
+                ln_w: res.to_device(&blk.ln_w)?,
+                ln_b: res.to_device(&blk.ln_b)?,
+                pw1_w: res.to_device(&blk.pw1_w)?,
+                pw1_b: res.to_device(&blk.pw1_b)?,
+                pw2_w: res.to_device(&blk.pw2_w)?,
+                pw2_b: res.to_device(&blk.pw2_b)?,
+                k: blk.k,
+                dilation: blk.dilation,
+            });
+        }
+        let head_w = res.to_device(&m.head_w)?;
+        let head_b = res.to_device(&m.head_b)?;
+        let d = m.dim;
+        let buf_x = res.alloc_dev(ROWS * d * 4)?;
+        let buf_tmp = res.alloc_dev(ROWS * d * 4)?;
+        let buf_hid = res.alloc_dev(ROWS * d * 2 * 4)?;
+
+        let mk_slot = |res: &mut CudaAlloc| -> Result<V5IoSlot, String> {
+            Ok(V5IoSlot {
+                h_stats: res.alloc_host(ROWS * V5_STATS * 4)? as *mut f32,
+                h_core: res.alloc_host(ROWS * 4)? as *mut i32,
+                h_res: res.alloc_host(ROWS * 4)? as *mut i32,
+                h_valid: res.alloc_host(ROWS)? as *mut u8,
+                h_out: res.alloc_host(ROWS * 3 * 4)? as *mut f32,
+                d_stats: res.alloc_dev(ROWS * V5_STATS * 4)?,
+                d_core: res.alloc_dev(ROWS * 4)?,
+                d_res: res.alloc_dev(ROWS * 4)?,
+                d_valid: res.alloc_dev(ROWS)?,
+                d_out: res.alloc_dev(ROWS * 3 * 4)?,
+                htod_done: res.new_event()?,
+                comp_done: res.new_event()?,
+                dtoh_done: res.new_event()?,
+            })
+        };
+        let slots = [mk_slot(&mut res)?, mk_slot(&mut res)?, mk_slot(&mut res)?];
+        Ok(V5Device {
+            name,
+            res,
+            s_htod,
+            s_comp,
+            s_dtoh,
+            f_stem,
+            f_dw_ln,
+            f_gemm_v5,
+            f_head,
+            dim: d,
+            ec,
+            er,
+            stem_w,
+            stem_b,
+            blocks,
+            head_w,
+            head_b,
+            buf_x,
+            buf_tmp,
+            buf_hid,
+            slots,
+            graph_cache: HashMap::new(),
+        })
+    }
+
+    fn host_in_mut(&mut self, slot: usize) -> (&mut [f32], &mut [i32], &mut [i32], &mut [u8]) {
+        let s = &self.slots[slot];
+        unsafe {
+            (
+                std::slice::from_raw_parts_mut(s.h_stats, ROWS * V5_STATS),
+                std::slice::from_raw_parts_mut(s.h_core, ROWS),
+                std::slice::from_raw_parts_mut(s.h_res, ROWS),
+                std::slice::from_raw_parts_mut(s.h_valid, ROWS),
+            )
+        }
+    }
+
+    fn enqueue_forward_kernels(&self, slot: usize, rows: usize) -> Res {
+        let s = &self.slots[slot];
+        let api = &self.res.api;
+        let rows_i = rows as c_int;
+        let d_i = self.dim as c_int;
+        let d2_i = (self.dim * 2) as c_int;
+        api.launch2(
+            self.f_stem,
+            (rows as u32, 1),
+            self.dim as u32,
+            self.s_comp,
+            &mut args!(s.d_core, s.d_res, s.d_stats, s.d_valid, self.ec, self.er, self.stem_w, self.stem_b, self.buf_x, rows_i, d_i),
+        )?;
+        let zero_ptr: Ptr = 0;
+        let act_silu: c_int = 2;
+        let act_none: c_int = 0;
+        let pw1_grid = (((self.dim * 2) / 64) as u32, rows.div_ceil(128) as u32);
+        let pw2_grid = ((self.dim / 64) as u32, rows.div_ceil(128) as u32);
+        for blk in &self.blocks {
+            let k_i = blk.k as c_int;
+            let dil_i = blk.dilation as c_int;
+            api.launch2(
+                self.f_dw_ln,
+                (rows as u32, 1),
+                self.dim as u32,
+                self.s_comp,
+                &mut args!(self.buf_x, blk.dw, blk.dw_b, blk.ln_w, blk.ln_b, s.d_valid, self.buf_tmp, rows_i, d_i, k_i, dil_i),
+            )?;
+            api.launch2(
+                self.f_gemm_v5,
+                pw1_grid,
+                256,
+                self.s_comp,
+                &mut args!(self.buf_tmp, blk.pw1_w, self.buf_hid, blk.pw1_b, s.d_valid, zero_ptr, rows_i, d2_i, d_i, act_silu),
+            )?;
+            api.launch2(
+                self.f_gemm_v5,
+                pw2_grid,
+                256,
+                self.s_comp,
+                &mut args!(self.buf_hid, blk.pw2_w, self.buf_x, blk.pw2_b, s.d_valid, self.buf_x, rows_i, d_i, d2_i, act_none),
+            )?;
+        }
+        api.launch2(
+            self.f_head,
+            (rows.div_ceil(128) as u32, 1),
+            128,
+            self.s_comp,
+            &mut args!(self.buf_x, self.head_w, self.head_b, s.d_out, rows_i, d_i),
+        )
+    }
+
+    fn get_or_capture_graph(&mut self, slot: usize, brows: usize) -> Result<Option<Handle>, String> {
+        if let Some(&ge) = self.graph_cache.get(&(slot, brows)) {
+            return Ok(Some(ge));
+        }
+        let Some(g) = &self.res.api.graphs else { return Ok(None) };
+        let (begin, end, inst, destroy_g) = (g.begin_capture, g.end_capture, g.instantiate, g.destroy_graph);
+        self.res.api.check(unsafe { begin(self.s_comp, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) }, "cuStreamBeginCapture")?;
+        let enq_res = self.enqueue_forward_kernels(slot, brows);
+        let mut graph = std::ptr::null_mut();
+        let end_rc = unsafe { end(self.s_comp, &mut graph) };
+        enq_res?;
+        self.res.api.check(end_rc, "cuStreamEndCapture")?;
+        let mut exec = std::ptr::null_mut();
+        let inst_rc = unsafe { inst(&mut exec, graph, 0) };
+        unsafe {
+            let _ = destroy_g(graph);
+        }
+        self.res.api.check(inst_rc, "cuGraphInstantiateWithFlags")?;
+        self.res.graph_execs.push(exec);
+        self.graph_cache.insert((slot, brows), exec);
+        Ok(Some(exec))
+    }
+
+    fn submit_async(&mut self, slot: usize, rows: usize) -> Res {
+        let brows = if self.res.api.graphs.is_some() { bucket_rows(rows) } else { rows };
+        if brows > rows {
+            unsafe {
+                std::slice::from_raw_parts_mut(self.slots[slot].h_valid.add(rows), brows - rows).fill(0);
+            }
+        }
+        let graph_exec = self.get_or_capture_graph(slot, brows)?;
+        let s = &self.slots[slot];
+        let api = &self.res.api;
+        api.check(unsafe { (api.cu_memcpy_htod_async)(s.d_stats, s.h_stats as *const c_void, rows * V5_STATS * 4, self.s_htod) }, "cuMemcpyHtoDAsync(stats)")?;
+        api.check(unsafe { (api.cu_memcpy_htod_async)(s.d_core, s.h_core as *const c_void, rows * 4, self.s_htod) }, "cuMemcpyHtoDAsync(core)")?;
+        api.check(unsafe { (api.cu_memcpy_htod_async)(s.d_res, s.h_res as *const c_void, rows * 4, self.s_htod) }, "cuMemcpyHtoDAsync(res)")?;
+        api.check(unsafe { (api.cu_memcpy_htod_async)(s.d_valid, s.h_valid as *const c_void, brows, self.s_htod) }, "cuMemcpyHtoDAsync(valid)")?;
+        api.check(unsafe { (api.cu_event_record)(s.htod_done, self.s_htod) }, "cuEventRecord(htod)")?;
+
+        api.check(unsafe { (api.cu_stream_wait_event)(self.s_comp, s.htod_done, 0) }, "cuStreamWaitEvent(htod)")?;
+        if let Some(ge) = graph_exec {
+            let launch = api.graphs.as_ref().unwrap().launch;
+            api.check(unsafe { launch(ge, self.s_comp) }, "cuGraphLaunch")?;
+        } else {
+            self.enqueue_forward_kernels(slot, rows)?;
+        }
+        api.check(unsafe { (api.cu_event_record)(s.comp_done, self.s_comp) }, "cuEventRecord(comp)")?;
+
+        api.check(unsafe { (api.cu_stream_wait_event)(self.s_dtoh, s.comp_done, 0) }, "cuStreamWaitEvent(comp)")?;
+        api.check(unsafe { (api.cu_memcpy_dtoh_async)(s.h_out as *mut c_void, s.d_out, rows * 12, self.s_dtoh) }, "cuMemcpyDtoHAsync")?;
+        api.check(unsafe { (api.cu_event_record)(s.dtoh_done, self.s_dtoh) }, "cuEventRecord(dtoh)")
+    }
+
+    fn finish_async(&self, slot: usize, rows: usize) -> Result<&[f32], String> {
+        let s = &self.slots[slot];
+        self.res.api.check(unsafe { (self.res.api.cu_event_synchronize)(s.dtoh_done) }, "cuEventSynchronize(dtoh)")?;
+        Ok(unsafe { std::slice::from_raw_parts(s.h_out, rows * 3) })
+    }
+}
+
+fn v5_tiles(n: usize) -> Vec<(usize, usize, usize, usize)> {
+    if n <= TILE + 2 * V5_MARGIN {
+        return vec![(0, n, 0, n)];
+    }
+    (0..n)
+        .step_by(TILE)
+        .map(|s| {
+            let e = (s + TILE).min(n);
+            (s.saturating_sub(V5_MARGIN), (e + V5_MARGIN).min(n), s, e)
+        })
+        .collect()
+}
+
+fn v5_job_rows(j: &Job) -> usize {
+    j.tiles[j.next..].iter().map(|&(a, b, _, _)| (b - a) + V5_GAP).sum()
+}
+
+fn pack_v5_batch(
+    ready: &mut VecDeque<u64>,
+    jobs: &mut HashMap<u64, Job>,
+    stats: &mut [f32],
+    core: &mut [i32],
+    res: &mut [i32],
+    valid: &mut [u8],
+) -> (usize, Vec<(u64, usize, usize)>) {
+    let mut rows = V5_GAP;
+    let mut placed = Vec::new();
+    while let Some(&jid) = ready.front() {
+        let job = jobs.get_mut(&jid).unwrap();
+        let mut fit = true;
+        while job.next < job.tiles.len() {
+            let (a, b, _, _) = job.tiles[job.next];
+            if rows + (b - a) + V5_GAP > ROWS {
+                fit = false;
+                break;
+            }
+            valid[rows - V5_GAP..rows].fill(0);
+            let len = b - a;
+            stats[rows * V5_STATS..(rows + len) * V5_STATS].copy_from_slice(&job.sig[a * V5_STATS..b * V5_STATS]);
+            for k in 0..len {
+                core[rows + k] = job.core[a + k] as i32;
+                res[rows + k] = job.res[a + k] as i32;
+            }
+            valid[rows..rows + len].fill(1);
+            placed.push((jid, job.next, rows));
+            rows += len + V5_GAP;
+            job.next += 1;
+        }
+        if job.next >= job.tiles.len() {
+            ready.pop_front();
+        }
+        if !fit {
+            break;
+        }
+    }
+    valid[rows - V5_GAP..rows].fill(0);
+    (rows, placed)
+}
+
+fn serve_v5_cuda(mut dev: V5Device, q: Arc<SharedQueue>) {
+    const MIN_OVERLAP_ROWS: usize = ROWS / 8;
+    let mut jobs: HashMap<u64, Job> = HashMap::new();
+    let mut ready: VecDeque<u64> = VecDeque::new();
+    let mut pulled = Vec::new();
+    let mut ready_rows = 0usize;
+    let mut next_id = 0u64;
+    let mut next_slot = 0usize;
+    let mut inflight: VecDeque<InFlight> = VecDeque::with_capacity(SLOTS);
+
+    loop {
+        let want = (2 * ROWS).saturating_sub(ready_rows);
+        pulled.clear();
+        let closed = if want > 0 { q.try_pull_up_to(want, &mut pulled) } else { false };
+        for j in pulled.drain(..) {
+            let id = next_id;
+            next_id += 1;
+            ready_rows += v5_job_rows(&j);
+            jobs.insert(id, j);
+            ready.push_back(id);
+        }
+
+        if inflight.len() == SLOTS || ready.is_empty() || (!inflight.is_empty() && !closed && ready_rows < MIN_OVERLAP_ROWS) {
+            if let Some(prev) = inflight.pop_front() {
+                let out = dev.finish_async(prev.slot, prev.rows).unwrap_or_else(|e| crate::common::fail(format!("GPU error: {e}")));
+                complete_batch(prev.placed, out, &mut jobs);
+                continue;
+            }
+            if ready.is_empty() {
+                match q.recv_one() {
+                    Some(j) => {
+                        let id = next_id;
+                        next_id += 1;
+                        ready_rows += v5_job_rows(&j);
+                        jobs.insert(id, j);
+                        ready.push_back(id);
+                        continue;
+                    }
+                    None => return,
+                }
+            }
+        }
+
+        let slot = next_slot;
+        next_slot = (next_slot + 1) % SLOTS;
+        let (rows, placed) = {
+            let (stats, core, res, valid) = dev.host_in_mut(slot);
+            pack_v5_batch(&mut ready, &mut jobs, stats, core, res, valid)
+        };
+        ready_rows = ready_rows.saturating_sub(rows.saturating_sub(V5_GAP));
+        if let Err(e) = dev.submit_async(slot, rows) {
+            crate::common::fail(format!("GPU error: {e}"));
+        }
+        inflight.push_back(InFlight { slot, rows, placed });
+    }
+}
+
+pub struct V5GpuPool {
+    queue: Arc<SharedQueue>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for V5GpuPool {
+    fn drop(&mut self) {
+        self.queue.close();
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+impl V5GpuPool {
+    pub fn new(m: &StudentV5, ordinals: &[i32]) -> Result<V5GpuPool, String> {
+        if ordinals.is_empty() {
+            return Err("no GPU devices specified".into());
+        }
+        let queue = Arc::new(SharedQueue::new());
+        let weights = Arc::new(m.clone());
+        let mut threads = Vec::new();
+        let mut last_err = String::new();
+        let pending: Vec<_> = ordinals
+            .iter()
+            .map(|&ord| {
+                let (ready_tx, ready_rx) = channel();
+                let w = weights.clone();
+                let q = queue.clone();
+                let handle = std::thread::spawn(move || match V5Device::new(&w, ord) {
+                    Ok(d) => {
+                        eprintln!("Running the v5 student model on {} (CUDA).", d.name);
+                        let _ = ready_tx.send(Ok(()));
+                        serve_v5_cuda(d, q);
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                    }
+                });
+                (ord, handle, ready_rx)
+            })
+            .collect();
+        for (ord, handle, rx) in pending {
+            match rx.recv().map_err(|e| e.to_string()).and_then(|r| r) {
+                Ok(()) => threads.push(handle),
+                Err(e) => {
+                    let _ = handle.join();
+                    eprintln!("Warning: could not use GPU {ord} for v5 student ({e}).");
+                    last_err = e;
+                }
+            }
+        }
+        if threads.is_empty() {
+            return Err(if last_err.is_empty() { "no usable CUDA GPU found for v5 student".into() } else { last_err });
+        }
+        Ok(V5GpuPool { queue, threads })
+    }
+
+    pub fn submit_t(&self, core: Vec<u32>, res: Vec<u32>, stats: Vec<f32>) -> Receiver<Vec<f32>> {
+        let n = core.len();
+        assert_eq!(res.len(), n);
+        assert_eq!(stats.len(), n * V5_STATS);
+        let (tx, rx) = channel();
+        if n == 0 {
+            let _ = tx.send(Vec::new());
+            return rx;
+        }
+        let job = Job { core, res, sig: stats, out: vec![0.0; n * 3], tiles: v5_tiles(n), next: 0, done: 0, tx };
+        self.queue.push(job);
+        rx
+    }
+
+    pub fn predict_t(&self, core: Vec<u32>, res: Vec<u32>, stats: Vec<f32>) -> Vec<f32> {
+        self.submit_t(core, res, stats).recv().expect("V5 GPU thread stopped")
     }
 }
 
@@ -998,6 +1556,47 @@ mod tests {
             let max = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
             eprintln!("n={} max abs diff GPU vs CPU {max:e}", reads[i].0.len());
             assert!(max < 1e-5, "read {i} n={} max diff {max}", reads[i].0.len());
+        }
+    }
+
+    #[test]
+    fn v5_gpu_matches_cpu() {
+        let path = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../dnn_models/v5_student_BrdUEdU_DNAr10_4_1/model.safetensors"));
+        if !path.exists() {
+            eprintln!("skipped: no v5 model at {}", path.display());
+            return;
+        }
+        let m = StudentV5::load(path);
+        let g = match V5GpuPool::new(&m, &[0]) {
+            Ok(g) => g,
+            Err(e) => return eprintln!("skipped: {e}"),
+        };
+        let mut x: u64 = 12345;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let reads: Vec<(Vec<u32>, Vec<u32>, Vec<f32>)> = [1, 17, 500, 4096, 17000]
+            .iter()
+            .map(|&n| {
+                (
+                    (0..n).map(|_| 1 + (rnd() % 1024) as u32).collect(),
+                    (0..n).map(|_| 1 + (rnd() % 256) as u32).collect(),
+                    (0..n * V5_STATS).map(|_| (rnd() % 2000) as f32 / 1000.0 - 1.0).collect(),
+                )
+            })
+            .collect();
+        let cpu: Vec<Vec<f32>> = reads.iter().map(|(c, r, s)| m.predict_t(c, r, s)).collect();
+        let gpu: Vec<Vec<f32>> = std::thread::scope(|s| {
+            let hs: Vec<_> = reads.iter().map(|(c, r, st)| s.spawn(|| g.predict_t(c.clone(), r.clone(), st.clone()))).collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (i, (a, b)) in cpu.iter().zip(&gpu).enumerate() {
+            let max = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            eprintln!("v5 n={} max abs diff GPU vs CPU {max:e}", reads[i].0.len());
+            assert!(max < 1e-5, "v5 read {i} n={} max diff {max}", reads[i].0.len());
         }
     }
 }

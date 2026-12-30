@@ -588,15 +588,27 @@ impl StudentV5 {
     }
 }
 
-/// The detect CNN on CPU, work-stealing GPU pool, or distilled v5 student.
+/// The detect CNN on CPU, work-stealing GPU pool, or distilled v5 student (CPU or CUDA).
 pub enum Net {
     Cpu(Model),
     Gpu(crate::gpu::GpuPool),
     V5(StudentV5),
+    V5Gpu(crate::gpu::V5GpuPool),
 }
 
 impl Net {
     pub fn load(dir: &str, gpu: Option<&str>) -> Net {
+        let parse_ordinals = |list: &str| -> Vec<i32> {
+            list.split(',')
+                .filter_map(|d| match d.parse::<i32>() {
+                    Ok(o) => Some(o),
+                    Err(_) => {
+                        eprintln!("Warning: ignoring invalid GPU device {d}.");
+                        None
+                    }
+                })
+                .collect()
+        };
         let p = Path::new(dir);
         let st_file = if p.is_file() { p.to_path_buf() } else { p.join("model.safetensors") };
         if st_file.is_file() {
@@ -607,7 +619,15 @@ impl Net {
                         if let Ok(s) = std::str::from_utf8(hdr) {
                             if s.contains("\"v5_t_convnext\"") {
                                 eprintln!("Loaded v5 distilled T-only ConvNeXt student ({}).", st_file.display());
-                                return Net::V5(StudentV5::load(&st_file));
+                                let student = StudentV5::load(&st_file);
+                                if let Some(list) = gpu {
+                                    let ordinals = parse_ordinals(list);
+                                    match crate::gpu::V5GpuPool::new(&student, &ordinals) {
+                                        Ok(pool) => return Net::V5Gpu(pool),
+                                        Err(e) => eprintln!("Warning: could not initialize GPU for v5 student ({e}). Running on CPU."),
+                                    }
+                                }
+                                return Net::V5(student);
                             }
                         }
                     }
@@ -616,16 +636,7 @@ impl Net {
         }
         let m = Model::load(dir);
         let Some(list) = gpu else { return Net::Cpu(m) };
-        let ordinals: Vec<i32> = list
-            .split(',')
-            .filter_map(|d| match d.parse::<i32>() {
-                Ok(o) => Some(o),
-                Err(_) => {
-                    eprintln!("Warning: ignoring invalid GPU device {d}.");
-                    None
-                }
-            })
-            .collect();
+        let ordinals = parse_ordinals(list);
         match crate::gpu::GpuPool::new(&m, &ordinals) {
             Ok(pool) => Net::Gpu(pool),
             Err(e) => {
@@ -639,7 +650,7 @@ impl Net {
         match self {
             Net::Cpu(m) => m.predict(&core, &res, &sig),
             Net::Gpu(pool) => pool.predict_owned(core, res, sig),
-            Net::V5(_) => unreachable!("use predict_t for v5 student"),
+            Net::V5(_) | Net::V5Gpu(_) => unreachable!("use predict_t for v5 student"),
         }
     }
 }

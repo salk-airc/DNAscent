@@ -205,8 +205,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) dwconv_smem(
     }
 }
 
-// Double-buffered 1x1 pointwise GEMM + folded bias + optional tanh.
-// Stride BM + 4 on As eliminates 4-way shared-memory bank conflicts on tile writes.
+// Double-buffered 1x1 pointwise GEMM + folded bias + optional activation (0=none, 1=tanh, 2=SiLU) + optional residual.
+// Splitting a0/a1 avoids holding 8 A-values simultaneously and eliminates register spills on sm_86.
 extern "C" __global__ void __launch_bounds__(256, 3) gemm_1x1(
         const float* __restrict__ x, const float* __restrict__ pw, float* __restrict__ y,
         const float* __restrict__ b, const unsigned char* __restrict__ valid, int rows, int N, int K, int act) {
@@ -221,8 +221,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) gemm_1x1(
 
     int ar0 = tid >> 2;
     int ar1 = ar0 + 64;
-    int ac4 = tid & 3;
-    int ac = ac4 * 4;
+    int ac = (tid & 3) * 4;
     int q0 = m0 + ar0;
     int q1 = m0 + ar1;
     int br = tid >> 4;
@@ -234,47 +233,37 @@ extern "C" __global__ void __launch_bounds__(256, 3) gemm_1x1(
         #pragma unroll
         for (int j = 0; j < 4; j++) acc[i][j] = 0.f;
 
-    {
-        float4 v0 = (q0 < rows) ? *reinterpret_cast<const float4*>(x + (size_t)q0 * K + ac) : make_float4(0.f, 0.f, 0.f, 0.f);
-        float4 v1 = (q1 < rows) ? *reinterpret_cast<const float4*>(x + (size_t)q1 * K + ac) : make_float4(0.f, 0.f, 0.f, 0.f);
-        As[0][ac][ar0] = v0.x; As[0][ac + 1][ar0] = v0.y; As[0][ac + 2][ar0] = v0.z; As[0][ac + 3][ar0] = v0.w;
-        As[0][ac][ar1] = v1.x; As[0][ac + 1][ar1] = v1.y; As[0][ac + 2][ar1] = v1.z; As[0][ac + 3][ar1] = v1.w;
-        *reinterpret_cast<float4*>(&Bs[0][br][bc4 * 4]) =
-            *reinterpret_cast<const float4*>(pw + (size_t)br * N + n0 + bc4 * 4);
-    }
-    __syncthreads();
-
     for (int k0 = 0; k0 < K; k0 += BK) {
         int cur = (k0 >> 4) & 1;
-        int nk = k0 + BK;
-        float4 nv0, nv1, nb;
-        if (nk < K) {
-            nv0 = (q0 < rows) ? *reinterpret_cast<const float4*>(x + (size_t)q0 * K + nk + ac) : make_float4(0.f, 0.f, 0.f, 0.f);
-            nv1 = (q1 < rows) ? *reinterpret_cast<const float4*>(x + (size_t)q1 * K + nk + ac) : make_float4(0.f, 0.f, 0.f, 0.f);
-            nb = *reinterpret_cast<const float4*>(pw + (size_t)(nk + br) * N + n0 + bc4 * 4);
-        }
+        float4 v0 = (q0 < rows) ? *reinterpret_cast<const float4*>(x + (size_t)q0 * K + k0 + ac) : make_float4(0.f, 0.f, 0.f, 0.f);
+        float4 v1 = (q1 < rows) ? *reinterpret_cast<const float4*>(x + (size_t)q1 * K + k0 + ac) : make_float4(0.f, 0.f, 0.f, 0.f);
+        As[cur][ac][ar0] = v0.x; As[cur][ac + 1][ar0] = v0.y; As[cur][ac + 2][ar0] = v0.z; As[cur][ac + 3][ar0] = v0.w;
+        As[cur][ac][ar1] = v1.x; As[cur][ac + 1][ar1] = v1.y; As[cur][ac + 2][ar1] = v1.z; As[cur][ac + 3][ar1] = v1.w;
+        *reinterpret_cast<float4*>(&Bs[cur][br][bc4 * 4]) =
+            *reinterpret_cast<const float4*>(pw + (size_t)(k0 + br) * N + n0 + bc4 * 4);
+        __syncthreads();
 
         #pragma unroll 4
         for (int k = 0; k < BK; k++) {
-            float4 a0 = *reinterpret_cast<const float4*>(&As[cur][k][ty * 8]);
-            float4 a1 = *reinterpret_cast<const float4*>(&As[cur][k][ty * 8 + 4]);
             float4 w = *reinterpret_cast<const float4*>(&Bs[cur][k][tx * 4]);
-            float av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
-            #pragma unroll
-            for (int i = 0; i < 8; i++) {
-                acc[i][0] = fmaf(av[i], w.x, acc[i][0]);
-                acc[i][1] = fmaf(av[i], w.y, acc[i][1]);
-                acc[i][2] = fmaf(av[i], w.z, acc[i][2]);
-                acc[i][3] = fmaf(av[i], w.w, acc[i][3]);
-            }
-        }
-
-        if (nk < K) {
-            int nxt = cur ^ 1;
-            As[nxt][ac][ar0] = nv0.x; As[nxt][ac + 1][ar0] = nv0.y; As[nxt][ac + 2][ar0] = nv0.z; As[nxt][ac + 3][ar0] = nv0.w;
-            As[nxt][ac][ar1] = nv1.x; As[nxt][ac + 1][ar1] = nv1.y; As[nxt][ac + 2][ar1] = nv1.z; As[nxt][ac + 3][ar1] = nv1.w;
-            *reinterpret_cast<float4*>(&Bs[nxt][br][bc4 * 4]) = nb;
-            __syncthreads();
+            float4 a0 = *reinterpret_cast<const float4*>(&As[cur][k][ty * 8]);
+            acc[0][0] = fmaf(a0.x, w.x, acc[0][0]); acc[0][1] = fmaf(a0.x, w.y, acc[0][1]);
+            acc[0][2] = fmaf(a0.x, w.z, acc[0][2]); acc[0][3] = fmaf(a0.x, w.w, acc[0][3]);
+            acc[1][0] = fmaf(a0.y, w.x, acc[1][0]); acc[1][1] = fmaf(a0.y, w.y, acc[1][1]);
+            acc[1][2] = fmaf(a0.y, w.z, acc[1][2]); acc[1][3] = fmaf(a0.y, w.w, acc[1][3]);
+            acc[2][0] = fmaf(a0.z, w.x, acc[2][0]); acc[2][1] = fmaf(a0.z, w.y, acc[2][1]);
+            acc[2][2] = fmaf(a0.z, w.z, acc[2][2]); acc[2][3] = fmaf(a0.z, w.w, acc[2][3]);
+            acc[3][0] = fmaf(a0.w, w.x, acc[3][0]); acc[3][1] = fmaf(a0.w, w.y, acc[3][1]);
+            acc[3][2] = fmaf(a0.w, w.z, acc[3][2]); acc[3][3] = fmaf(a0.w, w.w, acc[3][3]);
+            float4 a1 = *reinterpret_cast<const float4*>(&As[cur][k][ty * 8 + 4]);
+            acc[4][0] = fmaf(a1.x, w.x, acc[4][0]); acc[4][1] = fmaf(a1.x, w.y, acc[4][1]);
+            acc[4][2] = fmaf(a1.x, w.z, acc[4][2]); acc[4][3] = fmaf(a1.x, w.w, acc[4][3]);
+            acc[5][0] = fmaf(a1.y, w.x, acc[5][0]); acc[5][1] = fmaf(a1.y, w.y, acc[5][1]);
+            acc[5][2] = fmaf(a1.y, w.z, acc[5][2]); acc[5][3] = fmaf(a1.y, w.w, acc[5][3]);
+            acc[6][0] = fmaf(a1.z, w.x, acc[6][0]); acc[6][1] = fmaf(a1.z, w.y, acc[6][1]);
+            acc[6][2] = fmaf(a1.z, w.z, acc[6][2]); acc[6][3] = fmaf(a1.z, w.w, acc[6][3]);
+            acc[7][0] = fmaf(a1.w, w.x, acc[7][0]); acc[7][1] = fmaf(a1.w, w.y, acc[7][1]);
+            acc[7][2] = fmaf(a1.w, w.z, acc[7][2]); acc[7][3] = fmaf(a1.w, w.w, acc[7][3]);
         }
     }
 
@@ -297,6 +286,192 @@ extern "C" __global__ void __launch_bounds__(256, 3) gemm_1x1(
         }
         *reinterpret_cast<float4*>(y + (size_t)r * N + ch0) = out4;
     }
+}
+
+// Pointwise GEMM for v5 StudentV5: supports SiLU (act == 2) and optional residual add (res != nullptr).
+extern "C" __global__ void __launch_bounds__(256, 3) gemm_1x1_v5(
+        const float* __restrict__ x, const float* __restrict__ pw, float* y,
+        const float* __restrict__ b, const unsigned char* __restrict__ valid, const float* res,
+        int rows, int N, int K, int act) {
+    __shared__ float As[2][BK][BM + 4];
+    __shared__ float Bs[2][BK][BN];
+
+    int tid = threadIdx.x;
+    int tx = tid & 15;
+    int ty = tid >> 4;
+    int m0 = blockIdx.y * BM;
+    int n0 = blockIdx.x * BN;
+
+    int ar0 = tid >> 2;
+    int ar1 = ar0 + 64;
+    int ac = (tid & 3) * 4;
+    int q0 = m0 + ar0;
+    int q1 = m0 + ar1;
+    int br = tid >> 4;
+    int bc4 = tid & 15;
+
+    float acc[8][4];
+    #pragma unroll
+    for (int i = 0; i < 8; i++)
+        #pragma unroll
+        for (int j = 0; j < 4; j++) acc[i][j] = 0.f;
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        int cur = (k0 >> 4) & 1;
+        float4 v0 = (q0 < rows) ? *reinterpret_cast<const float4*>(x + (size_t)q0 * K + k0 + ac) : make_float4(0.f, 0.f, 0.f, 0.f);
+        float4 v1 = (q1 < rows) ? *reinterpret_cast<const float4*>(x + (size_t)q1 * K + k0 + ac) : make_float4(0.f, 0.f, 0.f, 0.f);
+        As[cur][ac][ar0] = v0.x; As[cur][ac + 1][ar0] = v0.y; As[cur][ac + 2][ar0] = v0.z; As[cur][ac + 3][ar0] = v0.w;
+        As[cur][ac][ar1] = v1.x; As[cur][ac + 1][ar1] = v1.y; As[cur][ac + 2][ar1] = v1.z; As[cur][ac + 3][ar1] = v1.w;
+        *reinterpret_cast<float4*>(&Bs[cur][br][bc4 * 4]) =
+            *reinterpret_cast<const float4*>(pw + (size_t)(k0 + br) * N + n0 + bc4 * 4);
+        __syncthreads();
+
+        #pragma unroll 4
+        for (int k = 0; k < BK; k++) {
+            float4 w = *reinterpret_cast<const float4*>(&Bs[cur][k][tx * 4]);
+            float4 a0 = *reinterpret_cast<const float4*>(&As[cur][k][ty * 8]);
+            acc[0][0] = fmaf(a0.x, w.x, acc[0][0]); acc[0][1] = fmaf(a0.x, w.y, acc[0][1]);
+            acc[0][2] = fmaf(a0.x, w.z, acc[0][2]); acc[0][3] = fmaf(a0.x, w.w, acc[0][3]);
+            acc[1][0] = fmaf(a0.y, w.x, acc[1][0]); acc[1][1] = fmaf(a0.y, w.y, acc[1][1]);
+            acc[1][2] = fmaf(a0.y, w.z, acc[1][2]); acc[1][3] = fmaf(a0.y, w.w, acc[1][3]);
+            acc[2][0] = fmaf(a0.z, w.x, acc[2][0]); acc[2][1] = fmaf(a0.z, w.y, acc[2][1]);
+            acc[2][2] = fmaf(a0.z, w.z, acc[2][2]); acc[2][3] = fmaf(a0.z, w.w, acc[2][3]);
+            acc[3][0] = fmaf(a0.w, w.x, acc[3][0]); acc[3][1] = fmaf(a0.w, w.y, acc[3][1]);
+            acc[3][2] = fmaf(a0.w, w.z, acc[3][2]); acc[3][3] = fmaf(a0.w, w.w, acc[3][3]);
+            float4 a1 = *reinterpret_cast<const float4*>(&As[cur][k][ty * 8 + 4]);
+            acc[4][0] = fmaf(a1.x, w.x, acc[4][0]); acc[4][1] = fmaf(a1.x, w.y, acc[4][1]);
+            acc[4][2] = fmaf(a1.x, w.z, acc[4][2]); acc[4][3] = fmaf(a1.x, w.w, acc[4][3]);
+            acc[5][0] = fmaf(a1.y, w.x, acc[5][0]); acc[5][1] = fmaf(a1.y, w.y, acc[5][1]);
+            acc[5][2] = fmaf(a1.y, w.z, acc[5][2]); acc[5][3] = fmaf(a1.y, w.w, acc[5][3]);
+            acc[6][0] = fmaf(a1.z, w.x, acc[6][0]); acc[6][1] = fmaf(a1.z, w.y, acc[6][1]);
+            acc[6][2] = fmaf(a1.z, w.z, acc[6][2]); acc[6][3] = fmaf(a1.z, w.w, acc[6][3]);
+            acc[7][0] = fmaf(a1.w, w.x, acc[7][0]); acc[7][1] = fmaf(a1.w, w.y, acc[7][1]);
+            acc[7][2] = fmaf(a1.w, w.z, acc[7][2]); acc[7][3] = fmaf(a1.w, w.w, acc[7][3]);
+        }
+    }
+
+    int ch0 = n0 + tx * 4;
+    float4 bv = *reinterpret_cast<const float4*>(b + ch0);
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        int r = m0 + ty * 8 + i;
+        if (r >= rows) continue;
+        size_t o = (size_t)r * N + ch0;
+        float4 out4 = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (valid[r]) {
+            float v0 = acc[i][0] + bv.x;
+            float v1 = acc[i][1] + bv.y;
+            float v2 = acc[i][2] + bv.z;
+            float v3 = acc[i][3] + bv.w;
+            if (act == 2) {
+                v0 = v0 / (1.f + expf(-v0));
+                v1 = v1 / (1.f + expf(-v1));
+                v2 = v2 / (1.f + expf(-v2));
+                v3 = v3 / (1.f + expf(-v3));
+            }
+            if (res) {
+                float4 rv = *reinterpret_cast<const float4*>(res + o);
+                v0 += rv.x; v1 += rv.y; v2 += rv.z; v3 += rv.w;
+            }
+            out4 = make_float4(v0, v1, v2, v3);
+        }
+        *reinterpret_cast<float4*>(y + o) = out4;
+    }
+}
+
+// v5 StudentV5 stem: gather emb_core(16) + emb_res(8) + stats(6) -> linear(30 -> D).
+// One block per row, blockDim.x == D (64 or 128).
+extern "C" __global__ void v5_stem(
+        const int* __restrict__ core, const int* __restrict__ res, const float* __restrict__ stats,
+        const unsigned char* __restrict__ valid, const float* __restrict__ ec, const float* __restrict__ er,
+        const float* __restrict__ stem_w, const float* __restrict__ stem_b, float* __restrict__ x,
+        int rows, int D) {
+    __shared__ float inp[32];
+    int r = blockIdx.x;
+    int ch = threadIdx.x;
+    if (r >= rows || ch >= D) return;
+    if (!valid[r]) {
+        x[(size_t)r * D + ch] = 0.f;
+        return;
+    }
+    if (ch < 16) {
+        inp[ch] = ec[(size_t)core[r] * 16 + ch];
+    } else if (ch < 24) {
+        inp[ch] = er[(size_t)res[r] * 8 + (ch - 16)];
+    } else if (ch < 30) {
+        inp[ch] = stats[(size_t)r * 6 + (ch - 24)];
+    }
+    __syncthreads();
+    float sum = stem_b[ch];
+    #pragma unroll 6
+    for (int k = 0; k < 30; k++) {
+        sum = fmaf(inp[k], stem_w[(size_t)k * D + ch], sum);
+    }
+    x[(size_t)r * D + ch] = sum;
+}
+
+// v5 StudentV5 dilated depthwise conv (k=7) + per-row LayerNorm (eps=1e-5).
+// One block per row, blockDim.x == D (64 or 128).
+extern "C" __global__ void v5_dw_ln(
+        const float* __restrict__ x, const float* __restrict__ dw, const float* __restrict__ dw_b,
+        const float* __restrict__ ln_w, const float* __restrict__ ln_b, const unsigned char* __restrict__ valid,
+        float* __restrict__ y, int rows, int D, int k_size, int dil) {
+    __shared__ float smem[256];
+    int r = blockIdx.x;
+    int ch = threadIdx.x;
+    if (r >= rows || ch >= D) return;
+    if (!valid[r]) {
+        y[(size_t)r * D + ch] = 0.f;
+        return;
+    }
+    int half = (k_size - 1) >> 1;
+    float v = dw_b[ch];
+    for (int j = 0; j < k_size; j++) {
+        int q = r + (j - half) * dil;
+        if (q >= 0 && q < rows) {
+            v = fmaf(x[(size_t)q * D + ch], dw[(size_t)ch * k_size + j], v);
+        }
+    }
+    smem[ch] = v;
+    __syncthreads();
+    // Parallel reduction for mean
+    for (int stride = D >> 1; stride > 0; stride >>= 1) {
+        if (ch < stride) smem[ch] += smem[ch + stride];
+        __syncthreads();
+    }
+    float mean = smem[0] / (float)D;
+    __syncthreads();
+    float diff = v - mean;
+    smem[ch] = diff * diff;
+    __syncthreads();
+    for (int stride = D >> 1; stride > 0; stride >>= 1) {
+        if (ch < stride) smem[ch] += smem[ch + stride];
+        __syncthreads();
+    }
+    float inv = rsqrtf(smem[0] / (float)D + 1e-5f);
+    y[(size_t)r * D + ch] = fmaf(diff * inv, ln_w[ch], ln_b[ch]);
+}
+
+// v5 StudentV5 classification head (D -> 3) + softmax.
+extern "C" __global__ void v5_head_softmax(
+        const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b,
+        float* __restrict__ out, int rows, int D) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    float l0 = b[0], l1 = b[1], l2 = b[2];
+    const float* xr = x + (size_t)r * D;
+    #pragma unroll 4
+    for (int c = 0; c < D; c++) {
+        float v = xr[c];
+        l0 = fmaf(v, w[c * 3], l0);
+        l1 = fmaf(v, w[c * 3 + 1], l1);
+        l2 = fmaf(v, w[c * 3 + 2], l2);
+    }
+    float m = fmaxf(fmaxf(l0, l1), l2);
+    float e0 = expf(l0 - m), e1 = expf(l1 - m), e2 = expf(l2 - m), s = e0 + e1 + e2;
+    out[(size_t)r * 3] = e0 / s;
+    out[(size_t)r * 3 + 1] = e1 / s;
+    out[(size_t)r * 3 + 2] = e2 / s;
 }
 
 // Fused depthwise + pointwise 1D separable conv for N == 64 (folded BN bias).
@@ -371,17 +546,25 @@ extern "C" __global__ void __launch_bounds__(256, 3) conv_sep(
 
         #pragma unroll 4
         for (int k = 0; k < BK; k++) {
-            float4 a0 = *reinterpret_cast<const float4*>(&As[k][ty * 8]);
-            float4 a1 = *reinterpret_cast<const float4*>(&As[k][ty * 8 + 4]);
             float4 w = *reinterpret_cast<const float4*>(&Bs[k][tx * 4]);
-            float av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
-            #pragma unroll
-            for (int i = 0; i < 8; i++) {
-                acc[i][0] = fmaf(av[i], w.x, acc[i][0]);
-                acc[i][1] = fmaf(av[i], w.y, acc[i][1]);
-                acc[i][2] = fmaf(av[i], w.z, acc[i][2]);
-                acc[i][3] = fmaf(av[i], w.w, acc[i][3]);
-            }
+            float4 a0 = *reinterpret_cast<const float4*>(&As[k][ty * 8]);
+            acc[0][0] = fmaf(a0.x, w.x, acc[0][0]); acc[0][1] = fmaf(a0.x, w.y, acc[0][1]);
+            acc[0][2] = fmaf(a0.x, w.z, acc[0][2]); acc[0][3] = fmaf(a0.x, w.w, acc[0][3]);
+            acc[1][0] = fmaf(a0.y, w.x, acc[1][0]); acc[1][1] = fmaf(a0.y, w.y, acc[1][1]);
+            acc[1][2] = fmaf(a0.y, w.z, acc[1][2]); acc[1][3] = fmaf(a0.y, w.w, acc[1][3]);
+            acc[2][0] = fmaf(a0.z, w.x, acc[2][0]); acc[2][1] = fmaf(a0.z, w.y, acc[2][1]);
+            acc[2][2] = fmaf(a0.z, w.z, acc[2][2]); acc[2][3] = fmaf(a0.z, w.w, acc[2][3]);
+            acc[3][0] = fmaf(a0.w, w.x, acc[3][0]); acc[3][1] = fmaf(a0.w, w.y, acc[3][1]);
+            acc[3][2] = fmaf(a0.w, w.z, acc[3][2]); acc[3][3] = fmaf(a0.w, w.w, acc[3][3]);
+            float4 a1 = *reinterpret_cast<const float4*>(&As[k][ty * 8 + 4]);
+            acc[4][0] = fmaf(a1.x, w.x, acc[4][0]); acc[4][1] = fmaf(a1.x, w.y, acc[4][1]);
+            acc[4][2] = fmaf(a1.x, w.z, acc[4][2]); acc[4][3] = fmaf(a1.x, w.w, acc[4][3]);
+            acc[5][0] = fmaf(a1.y, w.x, acc[5][0]); acc[5][1] = fmaf(a1.y, w.y, acc[5][1]);
+            acc[5][2] = fmaf(a1.y, w.z, acc[5][2]); acc[5][3] = fmaf(a1.y, w.w, acc[5][3]);
+            acc[6][0] = fmaf(a1.z, w.x, acc[6][0]); acc[6][1] = fmaf(a1.z, w.y, acc[6][1]);
+            acc[6][2] = fmaf(a1.z, w.z, acc[6][2]); acc[6][3] = fmaf(a1.z, w.w, acc[6][3]);
+            acc[7][0] = fmaf(a1.w, w.x, acc[7][0]); acc[7][1] = fmaf(a1.w, w.y, acc[7][1]);
+            acc[7][2] = fmaf(a1.w, w.z, acc[7][2]); acc[7][3] = fmaf(a1.w, w.w, acc[7][3]);
         }
         __syncthreads();
     }

@@ -1,6 +1,6 @@
 [package]
 name = "dnascent"
-version = "5.0.1"
+version = "5.0.2"
 edition = "2021"
 license = "GPL-3.0"
 description = "Rust implementation of DNAscent: BrdU and EdU detection in Oxford Nanopore reads"
