@@ -538,16 +538,8 @@ fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_r
     (cleaned_signals, cleaned_ranks)
 }
 
-fn median_f64(v: &mut [f64]) -> f64 {
-    if v.is_empty() {
-        return 0.0;
-    }
-    let mid = v.len() / 2;
-    let (_, m, _) = v.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-    *m
-}
-
-/// Fast O(N) signal-to-reference alignment using Dorado's `mv:B:c` move table and O(N) median/MAD + Huber IRLS scaling.
+/// Fast O(N) signal-to-reference alignment using Dorado's `mv:B:c` move table with automatic CTC lag
+/// calibration and Theil-Sen pore-model scaling.
 pub fn align_from_moves(r: &mut Read) -> bool {
     let Some((stride, moves)) = crate::hts::aux_move_table(&r.record) else {
         return false;
@@ -580,9 +572,22 @@ pub fn align_from_moves(r: &mut Read) -> bool {
         return false;
     }
 
-    let mut raw_means = Vec::with_capacity(ref_len);
-    let mut mod_means = Vec::with_capacity(ref_len);
+    // Compute per-base raw signal means once so we can calibrate Dorado's model-dependent
+    // CTC base lag (delta in -8..=+8) against DNAscent's 9-mer pore model center.
+    let base_means: Vec<f64> = base_lo
+        .iter()
+        .zip(&base_hi)
+        .map(|(&lo, &hi)| {
+            if lo < hi && hi <= r.raw.len() {
+                r.raw[lo..hi].iter().sum::<f64>() / (hi - lo) as f64
+            } else {
+                f64::NAN
+            }
+        })
+        .collect();
+
     let half_k = k / 2;
+    let mut anchors: Vec<(usize, u32, f64)> = Vec::with_capacity(ref_len);
     for ri in 0..=ref_len - k {
         let km = &r.reference_seq[ri..ri + k];
         if !km.iter().all(|&b| matches!(b, b'A' | b'C' | b'G' | b'T')) {
@@ -593,63 +598,84 @@ pub fn align_from_moves(r: &mut Read) -> bool {
             continue;
         }
         let q = r.ref_to_query.at(idx_ref) as usize;
-        if q >= qlen {
+        if q < qlen {
+            let rk = crate::data_io::kmer2index(km, k) as u32;
+            anchors.push((q, rk, cfg.pore_model[rk as usize].0));
+        }
+    }
+    if anchors.len() < 50 {
+        return false;
+    }
+
+    // Calibrate integer base lag delta in -8..=+8 on up to 600 evenly spaced anchors.
+    let stride_a = (anchors.len() / 600).max(1);
+    let mut best_delta: isize = 0;
+    let mut best_r = f64::NEG_INFINITY;
+    for delta in -8isize..=8 {
+        let (mut n, mut sx, mut sy, mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        for &(q, _, mm) in anchors.iter().step_by(stride_a) {
+            let qs = q as isize + delta;
+            if qs < 0 || (qs as usize) >= qlen {
+                continue;
+            }
+            let rm = base_means[qs as usize];
+            if rm > 0.0 && rm < 250.0 {
+                n += 1.0;
+                sx += mm;
+                sy += rm;
+                sxx += mm * mm;
+                syy += rm * rm;
+                sxy += mm * rm;
+            }
+        }
+        if n >= 40.0 {
+            let vx = n * sxx - sx * sx;
+            let vy = n * syy - sy * sy;
+            if vx > 1e-12 && vy > 1e-12 {
+                let r_val = (n * sxy - sx * sy) / (vx * vy).sqrt();
+                if r_val > best_r {
+                    best_r = r_val;
+                    best_delta = delta;
+                }
+            }
+        }
+    }
+    if !best_r.is_finite() || best_r < 0.40 {
+        return false;
+    }
+
+    let mut raw_means = Vec::with_capacity(anchors.len());
+    let mut mod_means = Vec::with_capacity(anchors.len());
+    let mut mod_ranks = Vec::with_capacity(anchors.len());
+    for &(q, rk, mm) in &anchors {
+        let qs = q as isize + best_delta;
+        if qs < 0 || (qs as usize) >= qlen {
             continue;
         }
-        let (lo, hi) = (base_lo[q], base_hi[q]);
-        if lo >= hi || hi > r.raw.len() {
-            continue;
-        }
-        let mean = r.raw[lo..hi].iter().sum::<f64>() / (hi - lo) as f64;
-        if mean > 0.0 && mean < 250.0 {
-            raw_means.push(mean);
-            mod_means.push(cfg.pore_model[crate::data_io::kmer2index(km, k)].0);
+        let rm = base_means[qs as usize];
+        if rm > 0.0 && rm < 250.0 {
+            raw_means.push(rm);
+            mod_means.push(mm);
+            mod_ranks.push(rk);
         }
     }
     if raw_means.len() < 50 {
         return false;
     }
 
-    let mut tmp_r = raw_means.clone();
-    let mut tmp_m = mod_means.clone();
-    let med_r = median_f64(&mut tmp_r);
-    let med_m = median_f64(&mut tmp_m);
-    for v in &mut tmp_r {
-        *v = (*v - med_r).abs();
-    }
-    for v in &mut tmp_m {
-        *v = (*v - med_m).abs();
-    }
-    let mad_r = median_f64(&mut tmp_r);
-    let mad_m = median_f64(&mut tmp_m);
-    if mad_r <= 1e-9 || mad_m <= 1e-9 {
+    let sq = quantile_medians(&raw_means, 10);
+    let mq = quantile_medians(&mod_means, 10);
+    let (init_scale, init_shift) = linear_regression(&mq, &sq);
+    if !init_scale.is_finite() || init_scale <= 0.0 || !init_shift.is_finite() {
         return false;
     }
-    let mut scale = mad_r / mad_m;
-    let mut shift = med_r - scale * med_m;
-
-    let delta = 1.5;
-    for _ in 0..4 {
-        let (mut sw, mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
-        for (&rm, &mm) in raw_means.iter().zip(&mod_means) {
-            let resid = ((rm - shift) / scale - mm).abs();
-            let w = if resid <= delta { 1.0 } else { delta / resid };
-            sw += w;
-            sx += w * mm;
-            sy += w * rm;
-            sxx += w * mm * mm;
-            sxy += w * mm * rm;
-        }
-        let denom = sw * sxx - sx * sx;
-        if denom.abs() > 1e-12 {
-            let new_scale = (sw * sxy - sx * sy) / denom;
-            let new_shift = (sy - new_scale * sx) / sw;
-            if new_scale.is_finite() && new_scale > 0.0 && new_shift.is_finite() {
-                scale = new_scale;
-                shift = new_shift;
-            }
-        }
-    }
+    let init = PoreParameters { shift: init_shift, scale: init_scale, events_per_base: 1.0 };
+    let fitted = estimate_scaling_theil_sen(&raw_means, &mod_ranks, init, &cfg.pore_model);
+    let (shift, scale) = if fitted.shift != -1.0 && fitted.scale.is_finite() && fitted.scale > 0.0 {
+        (fitted.shift, fitted.scale)
+    } else {
+        (init_shift, init_scale)
+    };
     r.scalings = PoreParameters { shift, scale, events_per_base: 1.0 };
 
     for ri in 0..=ref_len - k {
@@ -663,10 +689,11 @@ pub fn align_from_moves(r: &mut Read) -> bool {
             continue;
         }
         let q = r.ref_to_query.at(idx_ref) as usize;
-        if q >= qlen {
+        let qs = q as isize + best_delta;
+        if qs < 0 || (qs as usize) >= qlen {
             continue;
         }
-        let (lo, hi) = (base_lo[q], base_hi[q]);
+        let (lo, hi) = (base_lo[qs as usize], base_hi[qs as usize]);
         if lo >= hi || hi > r.raw.len() {
             continue;
         }
@@ -766,6 +793,59 @@ mod tests {
     use super::*;
 
     /// A flat signal gives infinite or nan Theil-Sen slopes; the fit fails instead of returning nan or zero scalings.
+    #[test]
+    fn diagnose_moves_vs_viterbi() {
+        let sam = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/work/all.sam");
+        let fa = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/work/ref.fa");
+        let p5 = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/work/pod5");
+        if !std::path::Path::new(sam).exists() { return; }
+        let reference = crate::data_io::import_reference_pfasta(fa);
+        let compact = crate::pod5::CompactPod5Index::scan_dir(p5);
+        let source = crate::reads::ReadSource::Pod5Dir { dir: p5, compact: &compact };
+        let mut reader = crate::hts::open_bam(sam, 1);
+        let names = reader.target_names();
+        let mut rec = crate::hts::Record::default();
+        let mut seen = 0;
+        while let Ok(true) = reader.read_record(&mut rec) {
+            let mut r1 = crate::reads::Read::new_from_source(rec.clone(), &names, &source, &reference);
+            let mut r2 = crate::reads::Read::new_from_source(rec.clone(), &names, &source, &reference);
+            if r1.missing || r1.ref_mismatch { continue; }
+            crate::pod5::get_signal(&mut r1);
+            crate::pod5::get_signal(&mut r2);
+            normalise_events(&mut r1, false);
+            if r1.event_alignment.is_empty() { continue; }
+            crate::alignment::eventalign(&mut r1, 50, false);
+            let ok = align_from_moves(&mut r2);
+            // Compare per-coord mean scaled signal between r1 (viterbi) and r2 (moves)
+            let mut m1 = std::collections::HashMap::new();
+            for ap in r1.positions() {
+                let vals: Vec<f32> = ap.signal.iter().copied().filter(|&v| v != 0.0).collect();
+                if !vals.is_empty() { m1.insert(ap.coord, (vals.len(), vals.iter().sum::<f32>() / vals.len() as f32)); }
+            }
+            let (mut xs, mut ys) = (Vec::new(), Vec::new());
+            for ap in r2.positions() {
+                let vals: Vec<f32> = ap.signal.iter().copied().filter(|&v| v != 0.0).collect();
+                if let Some(&(_, v1)) = m1.get(&ap.coord) {
+                    if !vals.is_empty() {
+                        xs.push(v1 as f64);
+                        ys.push((vals.iter().sum::<f32>() / vals.len() as f32) as f64);
+                    }
+                }
+            }
+            let n = xs.len() as f64;
+            let mx = xs.iter().sum::<f64>() / n;
+            let my = ys.iter().sum::<f64>() / n;
+            let num: f64 = xs.iter().zip(&ys).map(|(x, y)| (x - mx) * (y - my)).sum();
+            let dx: f64 = xs.iter().map(|x| (x - mx).powi(2)).sum();
+            let dy: f64 = ys.iter().map(|y| (y - my).powi(2)).sum();
+            let corr = num / (dx * dy).sqrt();
+            assert!(ok && corr > 0.75, "moves vs viterbi corr={corr:.4}");
+            seen += 1;
+            if seen >= 4 { break; }
+        }
+        assert!(seen >= 4);
+    }
+
     #[test]
     fn theil_sen_fails_on_flat_signal() {
         let model = &config().pore_model;
