@@ -1,6 +1,6 @@
 [project]
 name = "dnascent-train"
-version = "5.0.0"
+version = "5.0.1"
 description = "PyTorch distillation, model export, and simulation-based inference for DNAscent 5"
 requires-python = ">=3.10"
 dependencies = [

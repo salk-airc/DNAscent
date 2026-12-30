@@ -25,6 +25,7 @@ Stage: final
 %files
     pore_models /app/DNAscent/pore_models
     dnn_models/detect_model_BrdUEdU_DNAr10_4_1/model.safetensors /app/DNAscent/dnn_models/detect_model_BrdUEdU_DNAr10_4_1/model.safetensors
+    dnn_models/v5_student_BrdUEdU_DNAr10_4_1/model.safetensors /app/DNAscent/dnn_models/v5_student_BrdUEdU_DNAr10_4_1/model.safetensors
 
 %post
     apt-get update && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers libxext6 procps && rm -rf /var/lib/apt/lists/*

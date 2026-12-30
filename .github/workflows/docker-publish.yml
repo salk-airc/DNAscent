@@ -42,10 +42,11 @@ jobs:
         run: cargo build --release --locked
       - name: Package macOS release tarball
         run: |
-          mkdir -p dist/DNAscent/bin dist/DNAscent/dnn_models/detect_model_BrdUEdU_DNAr10_4_1
+          mkdir -p dist/DNAscent/bin dist/DNAscent/dnn_models/detect_model_BrdUEdU_DNAr10_4_1 dist/DNAscent/dnn_models/v5_student_BrdUEdU_DNAr10_4_1
           cp rust/target/release/DNAscent dist/DNAscent/bin/
           cp -R pore_models dist/DNAscent/
           cp dnn_models/detect_model_BrdUEdU_DNAr10_4_1/model.safetensors dist/DNAscent/dnn_models/detect_model_BrdUEdU_DNAr10_4_1/
+          cp dnn_models/v5_student_BrdUEdU_DNAr10_4_1/model.safetensors dist/DNAscent/dnn_models/v5_student_BrdUEdU_DNAr10_4_1/
           tar -czf DNAscent-macos-arm64.tar.gz -C dist DNAscent
       - name: Attach tarball to release
         env:

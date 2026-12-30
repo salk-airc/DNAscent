@@ -28,6 +28,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends libvulkan1 mesa
 COPY --from=build /src/rust/target/release/DNAscent /app/DNAscent/bin/DNAscent
 COPY pore_models /app/DNAscent/pore_models
 COPY dnn_models/detect_model_BrdUEdU_DNAr10_4_1/model.safetensors /app/DNAscent/dnn_models/detect_model_BrdUEdU_DNAr10_4_1/model.safetensors
+COPY dnn_models/v5_student_BrdUEdU_DNAr10_4_1/model.safetensors /app/DNAscent/dnn_models/v5_student_BrdUEdU_DNAr10_4_1/model.safetensors
 
 ENV PATH=/app/DNAscent/bin:$PATH \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics
