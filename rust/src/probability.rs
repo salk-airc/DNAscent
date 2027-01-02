@@ -32,6 +32,7 @@ pub fn ln_prod(x: f64, y: f64) -> f64 {
     if x.is_nan() || y.is_nan() { f64::NAN } else { x + y }
 }
 
+#[allow(dead_code)]
 #[inline]
 pub fn ln_greater_than(x: f64, y: f64) -> bool {
     if x.is_nan() || y.is_nan() { !x.is_nan() } else { x > y }

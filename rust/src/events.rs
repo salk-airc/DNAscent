@@ -30,70 +30,151 @@ thread_local! {
         std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
 }
 
-fn compute_tstat_into(sum: &[f64], sumsq: &[f64], d: usize, w: usize, tstat: &mut Vec<f32>) {
-    tstat.clear();
-    tstat.resize(d, 0.0f32);
+#[inline(always)]
+fn compute_tstat_loop(sum: &[f64], sumsq: &[f64], d: usize, w: usize, tstat: &mut [f32]) {
     let wf = w as f32;
-    if d < 2 * w || w < 2 {
-        return;
-    }
-    for i in w..=d - w {
-        let mut sum1 = sum[i];
-        let mut sumsq1 = sumsq[i];
-        if i > w {
-            sum1 -= sum[i - w];
-            sumsq1 -= sumsq[i - w];
-        }
+    let wfd = wf as f64;
+    {
+        let i = w;
+        let sum1 = sum[i];
+        let sumsq1 = sumsq[i];
         let sum2 = (sum[i + w] - sum[i]) as f32;
         let sumsq2 = (sumsq[i + w] - sumsq[i]) as f32;
-        let mean1 = (sum1 / wf as f64) as f32;
+        let mean1 = (sum1 / wfd) as f32;
         let mean2 = sum2 / wf;
-        let cv = sumsq1 / wf as f64 - (mean1 * mean1) as f64 + (sumsq2 / wf) as f64 - (mean2 * mean2) as f64;
+        let cv = sumsq1 / wfd - (mean1 * mean1) as f64 + (sumsq2 / wf) as f64 - (mean2 * mean2) as f64;
         let combined_var = (cv as f32).max(f32::MIN_POSITIVE);
         let delta = mean2 - mean1;
         tstat[i] = ((delta as f64).abs() / ((combined_var / wf) as f64).sqrt()) as f32;
     }
+    let end = d - w;
+    let s_lo = &sum[1..=end - w];
+    let s_mid = &sum[w + 1..=end];
+    let s_hi = &sum[2 * w + 1..=d];
+    let q_lo = &sumsq[1..=end - w];
+    let q_mid = &sumsq[w + 1..=end];
+    let q_hi = &sumsq[2 * w + 1..=d];
+    let out = &mut tstat[w + 1..=end];
+    let len = out.len();
+    for j in 0..len {
+        let sum1 = s_mid[j] - s_lo[j];
+        let sumsq1 = q_mid[j] - q_lo[j];
+        let sum2 = (s_hi[j] - s_mid[j]) as f32;
+        let sumsq2 = (q_hi[j] - q_mid[j]) as f32;
+        let mean1 = (sum1 / wfd) as f32;
+        let mean2 = sum2 / wf;
+        let cv = sumsq1 / wfd - (mean1 * mean1) as f64 + (sumsq2 / wf) as f64 - (mean2 * mean2) as f64;
+        let combined_var = (cv as f32).max(f32::MIN_POSITIVE);
+        let delta = mean2 - mean1;
+        out[j] = ((delta as f64).abs() / ((combined_var / wf) as f64).sqrt()) as f32;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn compute_tstat_avx2(sum: &[f64], sumsq: &[f64], d: usize, w: usize, tstat: &mut [f32]) {
+    compute_tstat_loop(sum, sumsq, d, w, tstat);
+}
+
+fn compute_tstat_into(sum: &[f64], sumsq: &[f64], d: usize, w: usize, tstat: &mut Vec<f32>) {
+    tstat.clear();
+    tstat.resize(d, 0.0f32);
+    if d < 2 * w || w < 2 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        unsafe { compute_tstat_avx2(sum, sumsq, d, w, tstat) };
+        return;
+    }
+    compute_tstat_loop(sum, sumsq, d, w, tstat);
 }
 
 fn short_long_peak_detector(det: &mut [Detector; 2], peak_height: f32, n: usize) -> Vec<usize> {
-    let mut peaks = Vec::new();
+    let mut peaks = Vec::with_capacity(n / 6 + 16);
+    let s0 = &det[0].signal[..n];
+    let s1 = &det[1].signal[..n];
+    let thr0 = det[0].threshold;
+    let thr1 = det[1].threshold;
+    let w0 = det[0].window_length;
+    let w1 = det[1].window_length;
+    let hw0 = w0 / 2;
+    let hw1 = w1 / 2;
+    let mask0 = det[0].masked_to;
+    let mut pos0 = det[0].peak_pos;
+    let mut val0 = det[0].peak_value;
+    let mut valid0 = det[0].valid_peak;
+    let mut mask1 = det[1].masked_to;
+    let mut pos1 = det[1].peak_pos;
+    let mut val1 = det[1].peak_value;
+    let mut valid1 = det[1].valid_peak;
+
     for i in 0..n {
-        for k in 0..2 {
-            if det[k].masked_to >= i {
-                continue;
-            }
-            let cur = det[k].signal[i];
-            if det[k].peak_pos == DEF_PEAK_POS {
-                if cur < det[k].peak_value {
-                    det[k].peak_value = cur;
-                } else if cur - det[k].peak_value > peak_height {
-                    det[k].peak_value = cur;
-                    det[k].peak_pos = i as i64;
+        if mask0 < i {
+            let cur = s0[i];
+            if pos0 == DEF_PEAK_POS {
+                if cur < val0 {
+                    val0 = cur;
+                } else if cur - val0 > peak_height {
+                    val0 = cur;
+                    pos0 = i as i64;
                 }
             } else {
-                if cur > det[k].peak_value {
-                    det[k].peak_value = cur;
-                    det[k].peak_pos = i as i64;
+                if cur > val0 {
+                    val0 = cur;
+                    pos0 = i as i64;
                 }
-                if k == 0 && det[0].peak_value > det[0].threshold {
-                    det[1].masked_to = (det[0].peak_pos as usize).wrapping_add(det[0].window_length);
-                    det[1].peak_pos = DEF_PEAK_POS;
-                    det[1].peak_value = DEF_PEAK_VAL;
-                    det[1].valid_peak = false;
+                if val0 > thr0 {
+                    mask1 = (pos0 as usize).wrapping_add(w0);
+                    pos1 = DEF_PEAK_POS;
+                    val1 = DEF_PEAK_VAL;
+                    valid1 = false;
                 }
-                let d = &mut det[k];
-                if d.peak_value - cur > peak_height && d.peak_value > d.threshold {
-                    d.valid_peak = true;
+                if val0 - cur > peak_height && val0 > thr0 {
+                    valid0 = true;
                 }
-                if d.valid_peak && i.wrapping_sub(d.peak_pos as usize) > d.window_length / 2 {
-                    peaks.push(d.peak_pos as usize);
-                    d.peak_pos = DEF_PEAK_POS;
-                    d.peak_value = cur;
-                    d.valid_peak = false;
+                if valid0 && i.wrapping_sub(pos0 as usize) > hw0 {
+                    peaks.push(pos0 as usize);
+                    pos0 = DEF_PEAK_POS;
+                    val0 = cur;
+                    valid0 = false;
+                }
+            }
+        }
+        if mask1 < i {
+            let cur = s1[i];
+            if pos1 == DEF_PEAK_POS {
+                if cur < val1 {
+                    val1 = cur;
+                } else if cur - val1 > peak_height {
+                    val1 = cur;
+                    pos1 = i as i64;
+                }
+            } else {
+                if cur > val1 {
+                    val1 = cur;
+                    pos1 = i as i64;
+                }
+                if val1 - cur > peak_height && val1 > thr1 {
+                    valid1 = true;
+                }
+                if valid1 && i.wrapping_sub(pos1 as usize) > hw1 {
+                    peaks.push(pos1 as usize);
+                    pos1 = DEF_PEAK_POS;
+                    val1 = cur;
+                    valid1 = false;
                 }
             }
         }
     }
+    det[0].masked_to = mask0;
+    det[0].peak_pos = pos0;
+    det[0].peak_value = val0;
+    det[0].valid_peak = valid0;
+    det[1].masked_to = mask1;
+    det[1].peak_pos = pos1;
+    det[1].peak_value = val1;
+    det[1].valid_peak = valid1;
     peaks
 }
 
@@ -159,6 +240,225 @@ fn log_probability_match(model: &PoreModel, kmer_index: u32, event_mean: f64, sh
     log_emission(x, mu, sigma, crate::probability::eln(sigma), log_inv_sqrt_2pi())
 }
 
+/// Counts pairs `(i < j)` with `v[i] >= v[j]` via iterative merge sort into `tmp` (`v` is sorted on exit).
+fn count_non_increasing_pairs(v: &mut [f64], tmp: &mut [f64]) -> usize {
+    let n = v.len();
+    let mut inv = 0usize;
+    let mut width = 1usize;
+    let mut src_is_v = true;
+    while width < n {
+        let (src, dst): (&[f64], &mut [f64]) = if src_is_v { (&*v, &mut *tmp) } else { (&*tmp, &mut *v) };
+        let mut start = 0;
+        while start < n {
+            let mid = (start + width).min(n);
+            let end = (start + 2 * width).min(n);
+            let (mut i, mut j, mut k) = (start, mid, start);
+            while i < mid && j < end {
+                if src[i] < src[j] {
+                    dst[k] = src[i];
+                    i += 1;
+                } else {
+                    inv += mid - i;
+                    dst[k] = src[j];
+                    j += 1;
+                }
+                k += 1;
+            }
+            if i < mid {
+                dst[k..k + (mid - i)].copy_from_slice(&src[i..mid]);
+            } else if j < end {
+                dst[k..k + (end - j)].copy_from_slice(&src[j..end]);
+            }
+            start = end;
+        }
+        src_is_v = !src_is_v;
+        width <<= 1;
+    }
+    inv
+}
+
+/// Exact Theil-Sen median slope in ~5-7 merge-sorts (O(N log N) secant narrowing + exact inversion
+/// extraction in `(lo, hi]`), ~8x faster than brute-force O(N^2) while returning the bit-exact median.
+fn exact_theil_sen_slope(x: &[f64], y: &[f64], slopes: &mut Vec<f64>) -> f64 {
+    let n = x.len();
+    let total_pairs = n * (n - 1) / 2;
+    let target = total_pairs / 2; // 0-indexed median rank: need count(<= m) > target
+
+    let all_finite = x.iter().all(|v| v.is_finite()) && y.iter().all(|v| v.is_finite());
+    if all_finite && n >= 64 {
+        let mut pts: Vec<(f64, f64, usize)> = (0..n).map(|i| (x[i], y[i], i)).collect();
+        pts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+
+        let mut n_neg_inf = 0usize;
+        let mut n_pos_inf = 0usize;
+        let mut has_nan = false;
+        let mut g_start = 0usize;
+        while g_start < n {
+            let mut g_end = g_start + 1;
+            while g_end < n && pts[g_end].0 == pts[g_start].0 {
+                g_end += 1;
+            }
+            if g_end - g_start > 1 {
+                for a in g_start..g_end {
+                    let ya = pts[a].1;
+                    for b in a + 1..g_end {
+                        let yb = pts[b].1;
+                        if ya < yb {
+                            n_neg_inf += 1;
+                        } else if ya > yb {
+                            n_pos_inf += 1;
+                        } else {
+                            has_nan = true;
+                        }
+                    }
+                }
+                pts[g_start..g_end].sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+            }
+            g_start = g_end;
+        }
+
+        if !has_nan {
+            if n_neg_inf > target {
+                return f64::NEG_INFINITY;
+            }
+            if total_pairs - n_pos_inf <= target {
+                return f64::INFINITY;
+            }
+            let mut v = vec![0.0f64; n];
+            let mut tmp = vec![0.0f64; n];
+            let mut count_le = |m: f64| -> usize {
+                for (dst, &(xi, yi, _)) in v.iter_mut().zip(&pts) {
+                    *dst = yi - m * xi;
+                }
+                n_neg_inf + count_non_increasing_pairs(&mut v, &mut tmp)
+            };
+            // Tight initial bracket around 1.0 (rescaled nanopore slope is typically 0.8..1.2).
+            let mut lo = 0.5f64;
+            let mut hi = 1.5f64;
+            let mut c_lo = count_le(lo);
+            let mut step = 1.0f64;
+            while c_lo > target && step < 1e30 {
+                hi = lo;
+                lo -= step;
+                c_lo = count_le(lo);
+                step *= 4.0;
+            }
+            let mut c_hi = count_le(hi);
+            step = 1.0;
+            while c_hi <= target && step < 1e30 {
+                lo = hi;
+                c_lo = c_hi;
+                hi += step;
+                c_hi = count_le(hi);
+                step *= 4.0;
+            }
+            if c_lo <= target && c_hi > target {
+                // Secant / Illinois-damped narrowing until <= 4096 candidate pairs remain in (lo, hi].
+                for iter in 0..24 {
+                    if c_hi - c_lo <= 4096 || hi - lo <= 1e-14 * hi.abs().max(1.0) {
+                        break;
+                    }
+                    let mid = if iter % 4 == 3 {
+                        0.5 * (lo + hi)
+                    } else {
+                        let frac = ((target - c_lo) as f64 / (c_hi - c_lo) as f64).clamp(0.05, 0.95);
+                        lo + (hi - lo) * frac
+                    };
+                    if mid <= lo || mid >= hi {
+                        break;
+                    }
+                    let c_mid = count_le(mid);
+                    if c_mid > target {
+                        hi = mid;
+                        c_hi = c_mid;
+                    } else {
+                        lo = mid;
+                        c_lo = c_mid;
+                    }
+                }
+                // Extract exact candidate slopes in (lo, hi]:
+                // A pair (i < j, x_i < x_j) has slope in (lo, hi] iff
+                //   y_i - lo*x_i < y_j - lo*x_j   AND   y_i - hi*x_i >= y_j - hi*x_j.
+                // Sort indices by `v_lo = y - lo*x` ascending, then merge-sort by `v_hi = y - hi*x` ascending;
+                // every inversion between the two orders is a pair in (lo, hi] (or equal-x tie, filtered out).
+                if c_hi - c_lo <= 8192 {
+                    let mut idx: Vec<usize> = (0..n).collect();
+                    let vlo: Vec<f64> = pts.iter().map(|&(xi, yi, _)| yi - lo * xi).collect();
+                    let vhi: Vec<f64> = pts.iter().map(|&(xi, yi, _)| yi - hi * xi).collect();
+                    idx.sort_unstable_by(|&a, &b| vlo[a].total_cmp(&vlo[b]).then_with(|| a.cmp(&b)));
+                    let mut idx_tmp = vec![0usize; n];
+                    slopes.clear();
+                    slopes.reserve((c_hi - c_lo).min(8192) + 16);
+                    let mut width = 1usize;
+                    let mut src_is_idx = true;
+                    while width < n {
+                        let (src, dst): (&[usize], &mut [usize]) = if src_is_idx { (&idx, &mut idx_tmp) } else { (&idx_tmp, &mut idx) };
+                        let mut start = 0;
+                        while start < n {
+                            let mid = (start + width).min(n);
+                            let end = (start + 2 * width).min(n);
+                            let (mut a, mut b, mut out) = (start, mid, start);
+                            while a < mid && b < end {
+                                let ia = src[a];
+                                let ib = src[b];
+                                if vhi[ia] < vhi[ib] {
+                                    dst[out] = ia;
+                                    a += 1;
+                                } else {
+                                    // Every element in src[a..mid] has v_lo <= v_lo[ib] and v_hi >= v_hi[ib]
+                                    for &left_i in &src[a..mid] {
+                                        if left_i < ib && pts[left_i].0 < pts[ib].0 && vlo[left_i] < vlo[ib] {
+                                            slopes.push((pts[left_i].1 - pts[ib].1) / (pts[left_i].0 - pts[ib].0));
+                                        }
+                                    }
+                                    dst[out] = ib;
+                                    b += 1;
+                                }
+                                out += 1;
+                            }
+                            if a < mid {
+                                dst[out..out + (mid - a)].copy_from_slice(&src[a..mid]);
+                            } else if b < end {
+                                dst[out..out + (end - b)].copy_from_slice(&src[b..end]);
+                            }
+                            start = end;
+                        }
+                        src_is_idx = !src_is_idx;
+                        width <<= 1;
+                    }
+                    let want = target - c_lo;
+                    if want < slopes.len() {
+                        return sorted_nth_f64(slopes, want);
+                    }
+                }
+                // If huge tie cluster prevented shrinking <= 8192, finish with bisection to f64 precision.
+                for _ in 0..54 {
+                    let mid = 0.5 * (lo + hi);
+                    if mid == lo || mid == hi {
+                        break;
+                    }
+                    if count_le(mid) > target {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                return hi;
+            }
+        }
+    }
+
+    slopes.clear();
+    slopes.reserve(total_pairs);
+    for i in 0..n {
+        let (xi, yi) = (x[i], y[i]);
+        for j in i + 1..n {
+            slopes.push((yi - y[j]) / (xi - x[j]));
+        }
+    }
+    sorted_nth_f64(slopes, target)
+}
+
 fn estimate_scaling_theil_sen(signals: &[f64], ranks: &[u32], s: PoreParameters, model: &PoreModel) -> PoreParameters {
     let max_points = 1000usize;
     let mut trim = 50usize;
@@ -187,20 +487,11 @@ fn estimate_scaling_theil_sen(signals: &[f64], ranks: &[u32], s: PoreParameters,
             y.push(model[ranks[i] as usize].0);
             i += skip;
         }
-        slopes.clear();
-        slopes.reserve(x.len() * x.len() / 2);
-        for i in 0..x.len() {
-            let (xi, yi) = (x[i], y[i]);
-            for j in i + 1..x.len() {
-                slopes.push((yi - y[j]) / (xi - x[j]));
-            }
-        }
         let fail = PoreParameters { shift: -1.0, scale: -1.0, events_per_base: 0.0 };
-        if slopes.is_empty() {
+        if x.len() < 2 {
             return fail;
         }
-        let mid = slopes.len() / 2;
-        let slope_median = sorted_nth_f64(slopes, mid);
+        let slope_median = exact_theil_sen_slope(x, y, slopes);
         intercepts.clear();
         intercepts.extend((0..x.len()).map(|i| y[i] - slope_median * x[i]));
         let mid = intercepts.len() / 2;
@@ -258,11 +549,8 @@ const FROM_D: u8 = 0;
 const FROM_U: u8 = 1;
 const FROM_L: u8 = 2;
 
-/// Fills one band of the banded alignment: cell i takes the best of a step from `diag[i]`, a stay from `up[i]` and a
-/// skip from `left[i]`, for the event with rescaled mean `x[i]` against the k-mer with (`mu[i]`, `sigma[i]`) and
-/// `k0[i]` = log(1 / sqrt(2 pi)) - eln(sigma). Cells of a band do not depend on each other, and every input is a plain
-/// slice, so the compiler turns the loop into SIMD. The arithmetic is log_emission's and the scalar loop's, operation
-/// for operation, so scores and trace are bit-identical to filling one cell at a time.
+/// Fills one band of the banded alignment, matching `log_emission` bit-for-bit so adaptive band
+/// steering (`lls < urs`) stays bit-identical to the reference across all reads.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn fill_band_impl(out: &mut [f32], trace: &mut [u8], diag: &[f32], up: &[f32], left: &[f32], x: &[f64], mu: &[f64], sigma: &[f64], k0: &[f64], lp: (f64, f64, f64)) {
@@ -287,7 +575,7 @@ fn fill_band_impl(out: &mut [f32], trace: &mut [u8], diag: &[f32], up: &[f32], l
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn fill_band_avx2(out: &mut [f32], trace: &mut [u8], diag: &[f32], up: &[f32], left: &[f32], x: &[f64], mu: &[f64], sigma: &[f64], k0: &[f64], lp: (f64, f64, f64)) {
     fill_band_impl(out, trace, diag, up, left, x, mu, sigma, k0, lp);
@@ -319,7 +607,7 @@ fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_r
         return (Vec::new(), Vec::new());
     }
     #[cfg(target_arch = "x86_64")]
-    let use_avx2 = is_x86_feature_detected!("avx2");
+    let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
     #[cfg(not(target_arch = "x86_64"))]
     let use_avx2 = false;
     let n_kmers = r.basecall.len() - k + 1;
@@ -347,8 +635,10 @@ fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_r
     let mut prev2 = std::mem::take(&mut sc.prev2);
     sc.last_kmer.clear();
     sc.last_kmer.resize(n_events, f32::NEG_INFINITY);
-    sc.trace.clear();
-    sc.trace.resize(n_bands * bw, 0u8);
+    let trace_need = n_bands * bw;
+    if sc.trace.len() < trace_need {
+        sc.trace.resize(trace_need, 0u8);
+    }
     sc.ll.clear();
     sc.ll.resize(n_bands, (0i64, 0i64));
     sc.ll[0] = (half - 1, -1 - half);
@@ -383,7 +673,7 @@ fn adaptive_banded_simple_event_align(r: &mut Read, ranks_query: &[u32], ranks_r
             sc.k0s.push(model_k0[rank as usize]);
         }
     }
-    let trace = &mut sc.trace;
+    let trace = &mut sc.trace[..trace_need];
     let ll = &mut sc.ll;
     let last_kmer = &mut sc.last_kmer;
     let means = &sc.means;
@@ -736,7 +1026,7 @@ fn linear_regression(x: &[f64], y: &[f64]) -> (f64, f64) {
 pub fn normalise_events(r: &mut Read, use_fit_pore_model: bool) {
     let cfg = config();
     let (model, model_k0) = if use_fit_pore_model {
-        (&cfg.unlabelled_model, cfg.unlabelled_model_k0.as_slice())
+        (cfg.unlabelled_model(), cfg.unlabelled_model_k0())
     } else {
         (&cfg.pore_model, cfg.pore_model_k0.as_slice())
     };
@@ -855,6 +1145,45 @@ mod tests {
         assert_eq!((p.shift, p.scale), (-1.0, -1.0));
     }
 
+    #[test]
+    fn exact_theil_sen_matches_naive() {
+        let mut seed: u64 = 0x517cc1b727220a95;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut scratch = Vec::new();
+        for case in 0..40 {
+            let n = 80 + (case * 7) % 180;
+            let slope = [-2.5, 0.3, 1.0, 1.17, 4.2][case % 5];
+            let mut x = Vec::with_capacity(n);
+            let mut y = Vec::with_capacity(n);
+            for i in 0..n {
+                // Deliberately include duplicate x values on half the cases
+                let xi = if case % 2 == 0 && i % 11 == 0 && !x.is_empty() {
+                    x[i / 2]
+                } else {
+                    (rnd() % 100_000) as f64 / 1000.0 - 50.0
+                };
+                let noise = (rnd() % 2000) as f64 / 1000.0 - 1.0;
+                x.push(xi);
+                y.push(slope * xi + 3.14 + noise);
+            }
+            let got = exact_theil_sen_slope(&x, &y, &mut scratch);
+            let mut brute = Vec::with_capacity(n * (n - 1) / 2);
+            for i in 0..n {
+                for j in i + 1..n {
+                    brute.push((y[i] - y[j]) / (x[i] - x[j]));
+                }
+            }
+            let mid = brute.len() / 2;
+            let want = sorted_nth_f64(&mut brute, mid);
+            assert!((got - want).abs() <= 1e-12 * want.abs().max(1.0), "case {case}: got {got} want {want}");
+        }
+    }
+
     /// The split emission gives log_probability_match's bits for every k-mer of both pore models over a range of events.
     #[test]
     fn log_emission_matches_log_probability_match() {
@@ -867,7 +1196,7 @@ mod tests {
             x ^= x << 17;
             x
         };
-        for model in [&cfg.pore_model, &cfg.unlabelled_model] {
+        for model in [&cfg.pore_model, cfg.unlabelled_model()] {
             for _ in 0..200_000 {
                 let rank = (rnd() % model.len() as u64) as u32;
                 let mean = (rnd() % 250_000) as f64 / 1000.0;

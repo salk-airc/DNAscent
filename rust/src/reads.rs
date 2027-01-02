@@ -77,6 +77,33 @@ impl AlignedPositions {
         }
     }
 
+    fn add_slice(&mut self, base: u32, span: usize, kmer: &[u8], coord: u32, query_idx: u32, ref_idx: u32, raw: &[f64], shift: f64, scale: f64) {
+        if self.kept.is_empty() {
+            self.base = base;
+            self.kept = vec![0; span];
+            self.meta = vec![([0; 9], 0, 0); span];
+            self.signal = vec![0.0; span * RAWDEPTH];
+        }
+        let slot = (coord - self.base) as usize;
+        if slot >= self.kept.len() {
+            return;
+        }
+        let mut n = self.kept[slot] as usize;
+        if n == 0 && !raw.is_empty() {
+            self.meta[slot] = (kmer[..9].try_into().unwrap(), query_idx, ref_idx);
+            self.present += 1;
+        }
+        let take = raw.len().min(RAWDEPTH - n);
+        if take > 0 {
+            let dst = &mut self.signal[slot * RAWDEPTH + n..slot * RAWDEPTH + n + take];
+            for (d, &v) in dst.iter_mut().zip(&raw[..take]) {
+                *d = ((v - shift) / scale) as f32;
+            }
+            n += take;
+            self.kept[slot] = n as u8;
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.present
     }
@@ -248,6 +275,21 @@ impl Read {
     pub fn add_signal(&mut self, kmer: &[u8], ref_pos: u32, query_idx: u32, ref_idx: u32, sig: f64) {
         let span = (self.ref_end - self.ref_start).max(0) as usize;
         self.ref_coord_to_ap.add(self.ref_start as u32, span, kmer, ref_pos, query_idx, ref_idx, sig);
+    }
+
+    pub fn add_signal_slice(&mut self, kmer: &[u8], ref_pos: u32, query_idx: u32, ref_idx: u32, raw_lo: usize, raw_hi: usize, shift: f64, scale: f64) {
+        let span = (self.ref_end - self.ref_start).max(0) as usize;
+        self.ref_coord_to_ap.add_slice(
+            self.ref_start as u32,
+            span,
+            kmer,
+            ref_pos,
+            query_idx,
+            ref_idx,
+            &self.raw[raw_lo..raw_hi],
+            shift,
+            scale,
+        );
     }
 
     pub fn positions(&self) -> Box<dyn Iterator<Item = AlignedPosition<'_>> + '_> {

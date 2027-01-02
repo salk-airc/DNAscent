@@ -205,13 +205,13 @@ extern "C" __global__ void __launch_bounds__(256, 4) dwconv_smem(
     }
 }
 
-// Double-buffered 1x1 pointwise GEMM + folded bias + optional activation (0=none, 1=tanh, 2=SiLU) + optional residual.
-// Splitting a0/a1 avoids holding 8 A-values simultaneously and eliminates register spills on sm_86.
+// Software-pipelined double-buffered 1x1 pointwise GEMM (BK=8 -> 12,544 B SMEM = 3 blocks/SM, 0 spills on sm_70..89).
+#define BK_PW 8
 extern "C" __global__ void __launch_bounds__(256, 3) gemm_1x1(
         const float* __restrict__ x, const float* __restrict__ pw, float* __restrict__ y,
         const float* __restrict__ b, const unsigned char* __restrict__ valid, int rows, int N, int K, int act) {
-    __shared__ float As[2][BK][BM + 4];
-    __shared__ float Bs[2][BK][BN];
+    __shared__ float As[2][BK_PW][BM + 4];
+    __shared__ float Bs[2][BK_PW][BN];
 
     int tid = threadIdx.x;
     int tx = tid & 15;
@@ -219,11 +219,9 @@ extern "C" __global__ void __launch_bounds__(256, 3) gemm_1x1(
     int m0 = blockIdx.y * BM;
     int n0 = blockIdx.x * BN;
 
-    int ar0 = tid >> 2;
-    int ar1 = ar0 + 64;
-    int ac = (tid & 3) * 4;
-    int q0 = m0 + ar0;
-    int q1 = m0 + ar1;
+    int ar = tid >> 1;
+    int ac = (tid & 1) * 4;
+    int q = m0 + ar;
     int br = tid >> 4;
     int bc4 = tid & 15;
 
@@ -233,18 +231,29 @@ extern "C" __global__ void __launch_bounds__(256, 3) gemm_1x1(
         #pragma unroll
         for (int j = 0; j < 4; j++) acc[i][j] = 0.f;
 
-    for (int k0 = 0; k0 < K; k0 += BK) {
-        int cur = (k0 >> 4) & 1;
-        float4 v0 = (q0 < rows) ? *reinterpret_cast<const float4*>(x + (size_t)q0 * K + k0 + ac) : make_float4(0.f, 0.f, 0.f, 0.f);
-        float4 v1 = (q1 < rows) ? *reinterpret_cast<const float4*>(x + (size_t)q1 * K + k0 + ac) : make_float4(0.f, 0.f, 0.f, 0.f);
-        As[cur][ac][ar0] = v0.x; As[cur][ac + 1][ar0] = v0.y; As[cur][ac + 2][ar0] = v0.z; As[cur][ac + 3][ar0] = v0.w;
-        As[cur][ac][ar1] = v1.x; As[cur][ac + 1][ar1] = v1.y; As[cur][ac + 2][ar1] = v1.z; As[cur][ac + 3][ar1] = v1.w;
-        *reinterpret_cast<float4*>(&Bs[cur][br][bc4 * 4]) =
-            *reinterpret_cast<const float4*>(pw + (size_t)(k0 + br) * N + n0 + bc4 * 4);
-        __syncthreads();
+    // Prologue: load k0 = 0
+    {
+        float4 va = (q < rows) ? *reinterpret_cast<const float4*>(x + (size_t)q * K + ac) : make_float4(0.f, 0.f, 0.f, 0.f);
+        As[0][ac][ar] = va.x; As[0][ac + 1][ar] = va.y; As[0][ac + 2][ar] = va.z; As[0][ac + 3][ar] = va.w;
+        if (br < BK_PW) {
+            *reinterpret_cast<float4*>(&Bs[0][br][bc4 * 4]) =
+                *reinterpret_cast<const float4*>(pw + (size_t)br * N + n0 + bc4 * 4);
+        }
+    }
+    __syncthreads();
 
-        #pragma unroll 4
-        for (int k = 0; k < BK; k++) {
+    int cur = 0;
+    for (int k0 = 0; k0 < K; k0 += BK_PW) {
+        int nxt = cur ^ 1;
+        float4 na = make_float4(0.f, 0.f, 0.f, 0.f);
+        float4 nb = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (k0 + BK_PW < K) {
+            if (q < rows) na = *reinterpret_cast<const float4*>(x + (size_t)q * K + k0 + BK_PW + ac);
+            if (br < BK_PW) nb = *reinterpret_cast<const float4*>(pw + (size_t)(k0 + BK_PW + br) * N + n0 + bc4 * 4);
+        }
+
+        #pragma unroll
+        for (int k = 0; k < BK_PW; k++) {
             float4 w = *reinterpret_cast<const float4*>(&Bs[cur][k][tx * 4]);
             float4 a0 = *reinterpret_cast<const float4*>(&As[cur][k][ty * 8]);
             acc[0][0] = fmaf(a0.x, w.x, acc[0][0]); acc[0][1] = fmaf(a0.x, w.y, acc[0][1]);
@@ -265,6 +274,13 @@ extern "C" __global__ void __launch_bounds__(256, 3) gemm_1x1(
             acc[7][0] = fmaf(a1.w, w.x, acc[7][0]); acc[7][1] = fmaf(a1.w, w.y, acc[7][1]);
             acc[7][2] = fmaf(a1.w, w.z, acc[7][2]); acc[7][3] = fmaf(a1.w, w.w, acc[7][3]);
         }
+
+        if (k0 + BK_PW < K) {
+            As[nxt][ac][ar] = na.x; As[nxt][ac + 1][ar] = na.y; As[nxt][ac + 2][ar] = na.z; As[nxt][ac + 3][ar] = na.w;
+            if (br < BK_PW) *reinterpret_cast<float4*>(&Bs[nxt][br][bc4 * 4]) = nb;
+            __syncthreads();
+        }
+        cur = nxt;
     }
 
     int ch0 = n0 + tx * 4;
@@ -288,13 +304,13 @@ extern "C" __global__ void __launch_bounds__(256, 3) gemm_1x1(
     }
 }
 
-// Pointwise GEMM for v5 StudentV5: supports SiLU (act == 2) and optional residual add (res != nullptr).
+// Pointwise GEMM for v5 StudentV5: BK=8 double-buffered (3 blocks/SM), SiLU (act == 2) + optional residual add.
 extern "C" __global__ void __launch_bounds__(256, 3) gemm_1x1_v5(
         const float* __restrict__ x, const float* __restrict__ pw, float* y,
         const float* __restrict__ b, const unsigned char* __restrict__ valid, const float* res,
         int rows, int N, int K, int act) {
-    __shared__ float As[2][BK][BM + 4];
-    __shared__ float Bs[2][BK][BN];
+    __shared__ float As[2][BK_PW][BM + 4];
+    __shared__ float Bs[2][BK_PW][BN];
 
     int tid = threadIdx.x;
     int tx = tid & 15;
@@ -302,11 +318,9 @@ extern "C" __global__ void __launch_bounds__(256, 3) gemm_1x1_v5(
     int m0 = blockIdx.y * BM;
     int n0 = blockIdx.x * BN;
 
-    int ar0 = tid >> 2;
-    int ar1 = ar0 + 64;
-    int ac = (tid & 3) * 4;
-    int q0 = m0 + ar0;
-    int q1 = m0 + ar1;
+    int ar = tid >> 1;
+    int ac = (tid & 1) * 4;
+    int q = m0 + ar;
     int br = tid >> 4;
     int bc4 = tid & 15;
 
@@ -316,18 +330,28 @@ extern "C" __global__ void __launch_bounds__(256, 3) gemm_1x1_v5(
         #pragma unroll
         for (int j = 0; j < 4; j++) acc[i][j] = 0.f;
 
-    for (int k0 = 0; k0 < K; k0 += BK) {
-        int cur = (k0 >> 4) & 1;
-        float4 v0 = (q0 < rows) ? *reinterpret_cast<const float4*>(x + (size_t)q0 * K + k0 + ac) : make_float4(0.f, 0.f, 0.f, 0.f);
-        float4 v1 = (q1 < rows) ? *reinterpret_cast<const float4*>(x + (size_t)q1 * K + k0 + ac) : make_float4(0.f, 0.f, 0.f, 0.f);
-        As[cur][ac][ar0] = v0.x; As[cur][ac + 1][ar0] = v0.y; As[cur][ac + 2][ar0] = v0.z; As[cur][ac + 3][ar0] = v0.w;
-        As[cur][ac][ar1] = v1.x; As[cur][ac + 1][ar1] = v1.y; As[cur][ac + 2][ar1] = v1.z; As[cur][ac + 3][ar1] = v1.w;
-        *reinterpret_cast<float4*>(&Bs[cur][br][bc4 * 4]) =
-            *reinterpret_cast<const float4*>(pw + (size_t)(k0 + br) * N + n0 + bc4 * 4);
-        __syncthreads();
+    {
+        float4 va = (q < rows) ? *reinterpret_cast<const float4*>(x + (size_t)q * K + ac) : make_float4(0.f, 0.f, 0.f, 0.f);
+        As[0][ac][ar] = va.x; As[0][ac + 1][ar] = va.y; As[0][ac + 2][ar] = va.z; As[0][ac + 3][ar] = va.w;
+        if (br < BK_PW) {
+            *reinterpret_cast<float4*>(&Bs[0][br][bc4 * 4]) =
+                *reinterpret_cast<const float4*>(pw + (size_t)br * N + n0 + bc4 * 4);
+        }
+    }
+    __syncthreads();
 
-        #pragma unroll 4
-        for (int k = 0; k < BK; k++) {
+    int cur = 0;
+    for (int k0 = 0; k0 < K; k0 += BK_PW) {
+        int nxt = cur ^ 1;
+        float4 na = make_float4(0.f, 0.f, 0.f, 0.f);
+        float4 nb = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (k0 + BK_PW < K) {
+            if (q < rows) na = *reinterpret_cast<const float4*>(x + (size_t)q * K + k0 + BK_PW + ac);
+            if (br < BK_PW) nb = *reinterpret_cast<const float4*>(pw + (size_t)(k0 + BK_PW + br) * N + n0 + bc4 * 4);
+        }
+
+        #pragma unroll
+        for (int k = 0; k < BK_PW; k++) {
             float4 w = *reinterpret_cast<const float4*>(&Bs[cur][k][tx * 4]);
             float4 a0 = *reinterpret_cast<const float4*>(&As[cur][k][ty * 8]);
             acc[0][0] = fmaf(a0.x, w.x, acc[0][0]); acc[0][1] = fmaf(a0.x, w.y, acc[0][1]);
@@ -348,6 +372,13 @@ extern "C" __global__ void __launch_bounds__(256, 3) gemm_1x1_v5(
             acc[7][0] = fmaf(a1.w, w.x, acc[7][0]); acc[7][1] = fmaf(a1.w, w.y, acc[7][1]);
             acc[7][2] = fmaf(a1.w, w.z, acc[7][2]); acc[7][3] = fmaf(a1.w, w.w, acc[7][3]);
         }
+
+        if (k0 + BK_PW < K) {
+            As[nxt][ac][ar] = na.x; As[nxt][ac + 1][ar] = na.y; As[nxt][ac + 2][ar] = na.z; As[nxt][ac + 3][ar] = na.w;
+            if (br < BK_PW) *reinterpret_cast<float4*>(&Bs[nxt][br][bc4 * 4]) = nb;
+            __syncthreads();
+        }
+        cur = nxt;
     }
 
     int ch0 = n0 + tx * 4;

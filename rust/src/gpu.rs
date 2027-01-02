@@ -685,10 +685,11 @@ fn pack_batch(
             valid[rows - GAP..rows].fill(0);
             let len = b - a;
             sig[rows * RAWDEPTH..(rows + len) * RAWDEPTH].copy_from_slice(&job.sig[a * RAWDEPTH..b * RAWDEPTH]);
-            for k in 0..len {
-                core[rows + k] = job.core[a + k] as i32;
-                res[rows + k] = job.res[a + k] as i32;
-            }
+            // core/res indices are <= 1024, so u32 and i32 share identical bit patterns; copy in bulk.
+            let core_i32: &[i32] = unsafe { std::slice::from_raw_parts(job.core[a..b].as_ptr() as *const i32, len) };
+            let res_i32: &[i32] = unsafe { std::slice::from_raw_parts(job.res[a..b].as_ptr() as *const i32, len) };
+            core[rows..rows + len].copy_from_slice(core_i32);
+            res[rows..rows + len].copy_from_slice(res_i32);
             valid[rows..rows + len].fill(1);
             placed.push((jid, job.next, rows));
             rows += len + GAP;
@@ -1358,10 +1359,10 @@ fn pack_v5_batch(
             valid[rows - V5_GAP..rows].fill(0);
             let len = b - a;
             stats[rows * V5_STATS..(rows + len) * V5_STATS].copy_from_slice(&job.sig[a * V5_STATS..b * V5_STATS]);
-            for k in 0..len {
-                core[rows + k] = job.core[a + k] as i32;
-                res[rows + k] = job.res[a + k] as i32;
-            }
+            let core_i32: &[i32] = unsafe { std::slice::from_raw_parts(job.core[a..b].as_ptr() as *const i32, len) };
+            let res_i32: &[i32] = unsafe { std::slice::from_raw_parts(job.res[a..b].as_ptr() as *const i32, len) };
+            core[rows..rows + len].copy_from_slice(core_i32);
+            res[rows..rows + len].copy_from_slice(res_i32);
             valid[rows..rows + len].fill(1);
             placed.push((jid, job.next, rows));
             rows += len + V5_GAP;

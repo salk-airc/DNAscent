@@ -206,9 +206,9 @@ pub fn sequence_probability(obs: &[f64], seq: &[u8], window: usize, use_brdu: bo
         .map(|i| {
             let kmer = &seq[i..i + k];
             let (mu, sg) = if i > 0 && use_brdu && brdu_start <= i && i <= brdu_end && kmer.contains(&b'T') {
-                cfg.analogue_model[kmer2index(kmer, k)]
+                cfg.analogue_model()[kmer2index(kmer, k)]
             } else {
-                cfg.unlabelled_model[kmer2index(kmer, k)]
+                cfg.unlabelled_model()[kmer2index(kmer, k)]
             };
             Gauss::new(mu, sg)
         })
@@ -372,8 +372,50 @@ pub fn ll_across_read(r: &mut Read, window: usize) {
     r.hr_detect_out = out;
 }
 
+/// Fast 6-decimal formatting for probabilities in `[0.0, 1.0]` without invoking general Dragonbox/Grisu.
+#[inline(always)]
+fn push_prob6(out: &mut String, p: f64) {
+    if p >= 0.0 && p <= 1.0 {
+        let mut n = (p * 1_000_000.0).round_ties_even() as u32;
+        if n > 1_000_000 {
+            n = 1_000_000;
+        }
+        let int_part = (n / 1_000_000) as u8;
+        let frac = n % 1_000_000;
+        let mut buf = [b'0'; 8];
+        buf[0] = b'0' + int_part;
+        buf[1] = b'.';
+        let hi = frac / 1000;
+        let lo = frac % 1000;
+        buf[2] = b'0' + (hi / 100) as u8;
+        buf[3] = b'0' + ((hi / 10) % 10) as u8;
+        buf[4] = b'0' + (hi % 10) as u8;
+        buf[5] = b'0' + (lo / 100) as u8;
+        buf[6] = b'0' + ((lo / 10) % 10) as u8;
+        buf[7] = b'0' + (lo % 10) as u8;
+        out.push_str(unsafe { std::str::from_utf8_unchecked(&buf) });
+    } else {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{p:.6}");
+    }
+}
+
+#[inline(always)]
+fn push_u32(out: &mut String, mut v: u32) {
+    let mut buf = [0u8; 10];
+    let mut i = 10;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
+}
+
 fn emit_detect_line(out_str: &mut String, coord: u32, edu: f64, brdu: f64, kmer: &[u8; 9], is_rev: bool) {
-    use std::fmt::Write as _;
     let mut rev = [0u8; 9];
     let km_bytes: &[u8] = if is_rev {
         for i in 0..9 {
@@ -393,8 +435,14 @@ fn emit_detect_line(out_str: &mut String, coord: u32, edu: f64, brdu: f64, kmer:
     } else {
         kmer
     };
-    let km = std::str::from_utf8(km_bytes).unwrap();
-    let _ = writeln!(out_str, "{coord}\t{edu:.6}\t{brdu:.6}\t{km}");
+    push_u32(out_str, coord);
+    out_str.push('\t');
+    push_prob6(out_str, edu);
+    out_str.push('\t');
+    push_prob6(out_str, brdu);
+    out_str.push('\t');
+    out_str.push_str(std::str::from_utf8(km_bytes).unwrap());
+    out_str.push('\n');
 }
 
 /// Computes compact 6-dim signal summary `(mean, std, q25, q50, q75, log_dx)` for the v5 T-only student.
@@ -906,10 +954,11 @@ pub fn detect_main(argv: &[String]) -> i32 {
         format!("{}{}", exe_path(), config().fn_dnn_model)
     };
 
-    // Load index, reference FASTA, and GPU/CPU model in parallel to hide startup latency.
+    // Load index, reference FASTA, pore model config, and GPU/CPU model in parallel to hide startup latency.
     let (legacy_index, compact_index, reference, model) = std::thread::scope(|sc| {
         let h_model = sc.spawn(|| if a.use_hmm { None } else { Some(Net::load(&model_dir, a.gpu.as_deref())) });
         let h_ref = sc.spawn(|| import_reference_pfasta(&a.reference));
+        let h_cfg = sc.spawn(|| { let _ = config(); });
         let (leg, cmp) = if !a.index.is_empty() {
             (Some(parse_index(&a.index)), None)
         } else {
@@ -919,6 +968,7 @@ pub fn detect_main(argv: &[String]) -> i32 {
             println!("ok ({} files, {} reads).", idx.files.len(), idx.map.len());
             (None, Some(idx))
         };
+        let _ = h_cfg.join();
         (leg, cmp, h_ref.join().unwrap(), h_model.join().unwrap())
     });
 

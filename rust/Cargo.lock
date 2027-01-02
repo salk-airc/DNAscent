@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "dnascent"
-version = "5.0.2"
+version = "5.0.3"
 dependencies = [
  "bstr",
  "flate2",

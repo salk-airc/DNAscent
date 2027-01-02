@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::time::Instant;
 
-pub const VERSION: &str = "5.0.2";
+pub const VERSION: &str = "5.0.3";
 
 pub fn show_version(_args: &[String]) -> i32 {
     println!("Version: {VERSION}");
